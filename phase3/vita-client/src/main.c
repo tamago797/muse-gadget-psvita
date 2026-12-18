@@ -178,7 +178,7 @@ int main(int argc, char *argv[]) {
     cfg.timeout_ms = 15000;
     g_link = muse_link_create(&cfg);
     SceUID thid = sceKernelCreateThread("muse_link", link_thread,
-                                        0x10000100, 0x40000, 0, 0, NULL);
+                                        0x10000100, 0x100000, 0, 0, NULL);
     if (thid >= 0) sceKernelStartThread(thid, 0, NULL);
 
     vita2d_init();
