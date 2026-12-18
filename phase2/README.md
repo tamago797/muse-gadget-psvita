@@ -62,6 +62,7 @@ GitHub Actions 的 Artifact 下載解壓後取得）。傳檔二選一：
    （若跳出權限警告，選 Yes 繼續）。
 2. 回 LiveArea，啟動「Muse Gadget Hello」泡泡。
 3. 看到紫色標題畫面、✕ 能計數、START 能退出，即 Phase 2 驗收通過。
+   （2026-12-18 已在 PCH-2000 / 3.65 Ensō 驗證通過。）
 
 常見問題：Windows 沒出現磁碟 → 換一條確定能傳資料的線、換 USB 孔，
 或改用 FTP；VitaShell 設定裡 USB 裝置選錯會看到空白/錯誤的磁碟，
