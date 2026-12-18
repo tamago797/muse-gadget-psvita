@@ -274,3 +274,26 @@ minimp3（CC0，vendored 自官方 SDK esp32 component）解碼後
 sceAudioOut 播放。錄音只送 Muse，不上傳第三方；本機保留一份
 `ux0:/data/muse/voice.wav` 供驗證。診斷：link.log 的
 `voice diag` / `chat diag tts` 行（不記內容）。
+
+## UI 改版（00.50）
+
+比照 wobsoriano PSP 版風格：近白到淺藍漸層、大量留白、左上
+狀態小字 + 彩色方塊（Joining Wi-Fi/Connecting 藍、Connected
+綠）、中央偏右大尺寸 Muse 角色、淡星芒閃爍；聆聽時角色靠左
+縮小、右側 Listening + 珊瑚粉波形條（麥克風即時音量）；回答
+時角色靠左、右側 Muse 標題 + 深灰文字串流（最近一問一答，
+↑↓/觸控拖曳捲動）。角色輕微浮動/呼吸，模式切換平滑移動。
+功能不變：△□×L 快捷、R 清除、○ IME、SELECT push-to-talk、
+START 退出。
+
+角色圖與 LiveArea icon 由 `tools/gen_assets.py` 從
+`assets/hatch.jpg`（Muse 大頭照）產生（需 Pillow）：白底
+flood-fill 去背成透明 RGBA `avatar.png`（打包為
+`app0:/avatar.png`）；icon0/bg/startup 為大頭照構圖，量化為
+8-bit indexed PNG（color type 3，sce_sys 必要條件）。
+
+## 按鍵改版（00.51）
+
+比照 PSP 版 Hold R to talk：**按住 R 語音**（放開送出）、
+**□ 清除對話**、待辦提醒移到 **SELECT 短按**。其他不變：
+△ 今日摘要、× 天氣、L 股價（0050 優先）、○ IME、START 退出。
