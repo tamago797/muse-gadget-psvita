@@ -28,13 +28,44 @@ cmake --build build
 
 注意：vdpm 套件名是 `libvita2d`，不是 `vita2d`。
 
-## 安裝到實機
+## 安裝到實機（Windows 11 傳檔）
 
-1. 把 `muse_gadget_hello.vpk` 用 VitaShell 的 FTP（SELECT 鍵開啟）或 USB
-   傳到 Vita 的 `ux0:/`。
-2. 在 VitaShell 裡點該 `.vpk` → Install。
-3. 回 LiveArea，啟動「Muse Gadget Hello」泡泡。
-4. 看到紫色標題畫面、✕ 能計數、START 能退出，即 Phase 2 驗收通過。
+先在 Windows 11 上準備好 `muse_gadget_hello.vpk`（本機編譯產物，或
+GitHub Actions 的 Artifact 下載解壓後取得）。傳檔二選一：
+
+### 方法 A：USB（推薦，最快）
+
+1. Vita 開 **VitaShell**，按 **START** 進設定，確認
+   「SELECT 按鈕」設為 **USB**、「USB 裝置」設為記憶卡
+   （有用 SD2Vita 則選 SD2Vita），按 START 退出設定。
+2. 用 Micro-USB **數據線**（PCH-2000；充電專用線不行）連接 Vita 與
+   Windows 11 電腦。
+3. 在 VitaShell 按 **SELECT**，Vita 會以隨身碟形式出現在 Windows
+   檔案總管（免裝驅動，Windows 11 內建支援）。
+4. 把 `muse_gadget_hello.vpk` 複製到該磁碟根目錄（即 Vita 的 `ux0:/`）。
+5. 複製完成後，在 Windows 安全退出該磁碟，再在 Vita 按 ○ 斷開 USB。
+
+### 方法 B：FTP（免線）
+
+1. Vita 與 Windows 11 電腦連同一個 Wi-Fi（Vita 只支援 2.4 GHz）。
+2. Vita 開 **VitaShell**，按 START 進設定，確認「SELECT 按鈕」設為
+   **FTP**，退出設定後按 **SELECT**，畫面會顯示
+   `ftp://<Vita 的 IP>:1337`。
+3. Windows 11 上用 FileZilla 或 WinSCP 連線：主機填該 IP、連接埠
+   `1337`、帳號密碼留空（匿名登入）。
+4. 把 `muse_gadget_hello.vpk` 上傳到 `ux0:/`，完成後在 Vita 按 ○
+   關閉 FTP。
+
+### 安裝與驗收
+
+1. 在 VitaShell 裡移到 `ux0:/muse_gadget_hello.vpk`，按 ✕ → Install
+   （若跳出權限警告，選 Yes 繼續）。
+2. 回 LiveArea，啟動「Muse Gadget Hello」泡泡。
+3. 看到紫色標題畫面、✕ 能計數、START 能退出，即 Phase 2 驗收通過。
+
+常見問題：Windows 沒出現磁碟 → 換一條確定能傳資料的線、換 USB 孔，
+或改用 FTP；VitaShell 設定裡 USB 裝置選錯會看到空白/錯誤的磁碟，
+確認選的是目前 `ux0:` 所在的儲存裝置。
 
 `.vpk` 是建置產物，不進 git（見根目錄 `.gitignore`）；要散佈時走
 GitHub Release（`v*` tag 觸發 workflow 的 release job）。
