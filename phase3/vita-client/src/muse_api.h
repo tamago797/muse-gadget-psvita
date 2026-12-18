@@ -20,13 +20,13 @@ typedef struct {
     int timeout_ms;
     /* Last transport failure detail (status 0), for UI/log.
      * Never contains token material. */
-    char last_error[192];
+    char last_error[512];
 } muse_api_client;
 
 typedef struct {
     char vm_id[128];
     char vm_name[128];
-    char vm_auth_token[1024]; /* per-VM bearer; never log */
+    char vm_auth_token[4096]; /* per-VM bearer; never log */
     int is_default;
 } muse_vm;
 
