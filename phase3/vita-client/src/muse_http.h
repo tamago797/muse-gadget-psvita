@@ -24,6 +24,8 @@ typedef struct {
 
 typedef struct {
     int status;          /* HTTP status, 0 if no response */
+    char error[192];     /* transport failure detail when status==0;
+                            never contains credentials */
     char *body;          /* malloc'd, NUL-terminated */
     size_t body_len;
     char location[512];  /* Location header, if any */
