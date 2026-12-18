@@ -1,104 +1,179 @@
-# Phase 3 里程碑 1：Vita 端 C 協議核心 + self-test VPK
+# Phase 3：Vita 端 Muse Gadget client
 
-狀態：完成（2026-12-18）。C 協議核心與 Python Spike
-（`../spike/`）行為 byte-for-byte 一致，host 測試 37/37 通過，
-self-test VPK 已編出（Title ID `MUSEV0002`，App 名「Muse Gadget」），
-待實機安裝驗證。本里程碑**不連網路、不用真實憑證**。
+狀態：里程碑 2 完成（2026-12-18）。里程碑 1 的 C 協議核心
+（self-test 實機 8/8 PASS）之上，新增網路棧與連線狀態機：
+refresh → fetch_vms →（wake）→ WSS → Noise XX → link.register →
+idle。Host mock 測試 37 + 29 項全過；新 VPK（Title ID
+`MUSEV0002`，版本 00.21）已編出待實機驗證。本里程碑**未連真實
+Muse 伺服器、未用真實憑證**，所有連線行為以假 transport 驗證。
 
 ## 架構與模組
 
 ```
 src/
-├── muse_crypto.h/.c  原語：SHA-256、HMAC、HKDF、AES-256-GCM、X25519
-├── muse_proto.h/.c   協議：Noise XX、chunk framing、service envelope、
-│                     control codec、link.register 組裝、token proof
-└── main.c            libvita2d self-test 畫面（開機自動跑，START 退出）
-tests/test_proto.c    host 測試（系統 gcc，與 Vita 同一份協議碼）
-tools/gen_icons.py    LiveArea 圖示產生（8-bit indexed PNG，見下）
+├── muse_crypto.h/.c    原語：SHA-256、HMAC、HKDF、AES-256-GCM、X25519
+├── muse_proto.h/.c     協議：Noise XX、chunk framing、service envelope、
+│                       control codec、link.register、token proof
+├── muse_platform.h/.c  RNG 注入、時鐘、檔案 I/O（Vita sceIo / host stdio）
+├── muse_store.h/.c     identity/pairing/sdk_token 解析與 token 原子更新
+├── muse_transport.h/.c 位元組流傳輸 vtable（工廠注入，host 可換假傳輸）
+├── muse_tls_vita.c     Vita 專用：mbedtls TLS over BSD socket
+├── muse_http.h/.c      最小 HTTP/1.1 client（redirect 政策見下）
+├── muse_ws.h/.c        最小 RFC 6455 WebSocket client
+├── muse_api.h/.c       token refresh / fetch_vms / wake
+├── muse_link.h/.c      連線狀態機（step 驅動，狀態回報 UI）
+└── main.c              self-test + 狀態畫面（狀態機跑 worker thread）
+tests/
+├── test_proto.c        協議核心 host 測試（37 項，里程碑 1）
+├── test_link.c         假伺服器 mock 測試（29 項，里程碑 2）
+└── run.sh              兩套一起跑
+third_party/jansson/    vendored jansson 2.15.1（MIT，含 LICENSE）
+cacert.pem              Mozilla CA bundle（打包進 VPK，見下）
+tools/gen_icons.py      LiveArea 圖示（8-bit indexed PNG）
 ```
 
-協議邏輯與平台無關：不碰 socket、不碰檔案，隨機私鑰與 buffer
-由呼叫端供應。之後里程碑的模組切分（依 `../README.md` 2.3）：
-`ws_client`（wslay + mbedtls TLS）、`muse_api`（fetch_vms/refresh）、
-`link`（control stream）、`chat`（NDJSON）、`store`
-（identity/pairing 讀寫）會接在 `muse_proto` 之上，`main.c`
-屆時換成正式 UI。
+分層原則：協議核心與狀態機不碰 socket/檔案系統 API，傳輸與
+時鐘、RNG 全部注入；host 測試與 Vita 跑同一份邏輯碼。
 
-## 加密原語選型
+## 選型
 
-自帶可攜 C 實作，理由：
+| 需求 | 選擇 | 理由 |
+|---|---|---|
+| TLS | vdpm `mbedtls` 3.6.5 直接使用 | 只需要一條 TLS 棧同時服務 HTTPS 與 WSS；`curl-mbedtls` 多一層依賴與 glue，本專案的 HTTP 需求（3 個 endpoint）用最小 client 即可，且最小 client 能在 host 以假傳輸完整測試 |
+| JSON | jansson 2.15.1，**vendored 原始碼** | vdpm 的 `libjansson.a` 是 PIC 編譯，`vita-elf-create` 拒絕其 GOT relocation（`Invalid relocation type 25`，實測）；vendored 後 host 與 Vita 同一份碼。`jansson_private_config.h` 為 host configure 產物，已手動關閉 Vita newlib 缺少的 `HAVE_DLFCN_H`/`HAVE_ENDIAN_H` |
+| WebSocket | **自寫最小 client**（約 400 行） | 只需 binary frame、ping/pong、close、fragment 重組；wslay 1.1.1 已安裝評估，但其 callback 模型與 mbedtls BIO 整合仍需自寫 glue，且無法在 host 以同一份碼測試。自寫版含 SHA-1/base64 驗證 `Sec-WebSocket-Accept`、client frame masking、拒絕 masked server frame |
+| Noise 原語 | 沿用里程碑 1 自帶實作 | host 無 mbedtls headers；同一份碼對照 Spike 向量。AES table-based、非 constant-time、未審計（見限制） |
+| RNG | Vita `sceKernelGetRandomNumber`；TLS 用其播種 CTR-DRBG | host 測試注入固定 RNG |
+| pthread | 連結 vdpm `pthread` | mbedcrypto threading 需要；其本身無 GOT relocation |
 
-1. Host 測試環境有 `libmbedcrypto.so` 但**沒有 mbedtls headers**，
-   無法在 host 直接用 mbedtls；里程碑 1 的目標是 host 與 Vita
-   跑同一份協議邏輯碼對照 Spike 向量。
-2. Noise 需要的原語集合小（SHA-256/HMAC/HKDF/AES-256-GCM/X25519），
-   自帶實作約 600 行，全部以 RFC 7748、NIST GCM、官方
-   token-proof 向量與 Spike 固定向量驗證。
-3. TLS 里程碑會引入 vdpm `mbedtls` 做傳輸層；屆時 Noise 原語
-   可評估遷移到 mbedtls（`mbedtls_gcm`、curve25519 ECDH）。
+## CA bundle
 
-注意：自帶 AES 為 table-based、**非 constant-time、未經審計**，
-僅供本專案協議使用，不要挪作他用。X25519 用 16-limb radix-2^16
-field arithmetic（ARMv7 無 `__int128`，5x51 limb 版在 Vita
-工具鏈編不過，這是實作時踩到的坑）。
+- 來源：Mozilla 根憑證（經 curl 專案發行），
+  `https://curl.se/ca/cacert.pem`，資料日期 2026-12-03，
+  113 張憑證、189,475 bytes，repo 內 `cacert.pem`。
+- 打包：VPK 內 `app0:/cacert.pem`；執行時優先讀
+  `ux0:/data/muse/cacert.pem`（使用者可自行更新覆蓋），
+  其次 `app0:/cacert.pem`。
+- 驗證永遠開啟：`MBEDTLS_SSL_VERIFY_REQUIRED` + SNI/hostname
+  檢查 + verify result 檢查；CA 載入失敗直接連線失敗
+  （fail closed），沒有不安全 fallback。iTLS-Enso 只 patch
+  系統 SceHttp/SceSsl，對本 app 的 mbedtls 無效也不需要。
+- 更新方式：下載新版 cacert.pem 放到 `ux0:/data/muse/`，
+  或更新 repo 內檔案重編 VPK。
+
+## 連線狀態機
+
+```
+unpaired ──(pairing.json 出現)──► refresh ─► fetch_vms ─► connect_ws
+invalid pairing ──┘                  │            │           │
+                                     │            │      5xx ─► wake + backoff
+                              401 ─► auth rejected        401/403 ─► 重新 fetch
+connect_ws ─► noise ─► register ─► idle（control stream 長連線）
+idle ── link.unpaired 事件 ─► unpaired by Muse
+任何階段失敗 ─► backoff（2s 指數退避，上限 60s；auth 類下限 15s）
+```
+
+政策（對照官方 SDK Linux client）：
+
+- 無 `pairing.json`：停在 `unpaired`，**完全不碰網路**，
+  每 2 秒重查檔案，配對移轉後自動開始。
+- pairing 檔存在但欄位不合法（缺 token、node_id 格式不符等）：
+  `invalid pairing`，同樣不連線。
+- access token 超過 3 小時才 refresh；refresh 間隔下限 300 秒；
+  refresh 401 → `auth rejected`（配對被撤銷，需重新配對）；
+  暫時性失敗沿用舊 token 繼續。auth rejected / unpaired by
+  Muse 每 60 秒才重查配對檔，不打伺服器。
+- `api_url_v2` / `noise_host` 只接受 allowlist
+  （`api.muse.ai`、`hatch-api.meta.ai`、`hatch.metaaivm.com`），
+  其餘一律退回預設值，避免配對檔被竄改導向假伺服器。
+- VM 選擇：`preferred_vm_id` > default > 第一台。
+- WSS upgrade 5xx 視為 VM 休眠：呼叫 wake（間隔下限 30 秒）
+  後退避重連；401/403 重新 fetch_vms 拿新憑證。
+- `link.register` 以空 `commands_v2` 註冊；收到 `link.invoke`
+  一律回 `ok:false`（尚無指令實作）。chat 串流尚未實作。
+- HTTP redirect：最多 5 次、僅同源、POST 僅 307/308
+  （token 不外洩到跨源）。
+- token 值永遠不出現在畫面或 log；UI 只顯示狀態、detail
+  （錯誤碼/階段）與 node_id。
 
 ## Host 測試
 
 ```sh
 phase3/vita-client/tests/run.sh
-# 37 passed, 0 failed
+# 37 passed, 0 failed   (test_proto)
+# 29 passed, 0 failed   (test_link)
 ```
 
-涵蓋：RFC 7748 向量、低階點拒絕、NIST AES-GCM、Noise XX
-固定金鑰三段訊息與 transport 與 Spike 產生的向量 byte-for-byte、
-framing（含多 chunk 重組）、envelope 與 Spike/SDK 相同 bytes、
-control codec、link.register JSON、官方 token-proof 向量、
-全棧本機 control request。
+`test_link` 以腳本化假 transport 模擬伺服器：pairing/identity
+解析（含壞檔、惡意 host 退回預設）、token 更新保留其他欄位、
+URL 解析、redirect 同源/跨源、chunked body、完整狀態機
+refresh → fetch_vms → WSS upgrade（驗 bearer 與 preferred VM）
+→ Noise responder 握手 → 解密驗證 link.register → 回覆 →
+idle、link.invoke 回 link.result、無配對不連線、invalid
+pairing、refresh 401 → auth rejected、WSS 502 → wake + backoff、
+link.unpaired 事件。
 
 ## 編譯 VPK
 
 ```sh
 export VITASDK="$HOME/vitasdk"
 export PATH="$VITASDK/bin:$PATH"
+yes | vdpm install mbedtls   # libvita2d 已裝；jansson 已 vendored
 cmake -S phase3/vita-client -B build-vita
 cmake --build build-vita
 # 產物：build-vita/muse_gadget.vpk
 ```
 
 `sce_sys/` PNG 必須是 **8-bit indexed**，24-bit truecolour 會讓
-安裝在約 99% 以 `0x8010113D` 失敗（Phase 2 教訓）；
-`tools/gen_icons.py` 已輸出 indexed PNG，不要改回 RGB。
+安裝以 `0x8010113D` 失敗（Phase 2 教訓）。
 
-## Self-test 驗收（實機）
+## 驗收（實機）
 
-1. 依 `../../phase2/README.md` 的 Windows 11 USB/FTP 步驟傳
-   `muse_gadget.vpk` 到 `ux0:/` 並安裝（與 hello-world 是不同
-   Title ID，可並存）。
-2. 啟動「Muse Gadget」泡泡，畫面應顯示 `8/8 passed` 與逐項 PASS：
-   x25519、aes256-gcm、noise xx handshake、noise transport、
-   envelope、chunk framing、control + link.register、token-proof。
-3. 畫面另顯示 `pairing.json: not found (expected)`
-   （只檢查 `ux0:/data/muse/pairing.json` 存在與否，不讀內容；
-   配對移轉完成後應變為 found）。
+1. 傳 `muse_gadget_phase3.vpk` 到 `ux0:/` 安裝（同 Title ID
+   `MUSEV0002`，覆蓋里程碑 1 版本）。
+2. 無配對檔時啟動：畫面應顯示 `self-test: 8/8 passed`、
+   `state: unpaired` 與提示把 pairing.json 放到
+   `ux0:/data/muse/`；此狀態不應有任何網路連線嘗試。
+3. （配對移轉後）放好 pairing.json 再啟動：狀態應依序經過
+   refresh / fetch_vms / connect_ws / noise / register 到
+   `idle`；失敗時顯示階段與錯誤碼，不顯示 token。
 4. START 退出。
 
-## 已知限制
+## 已知限制與未解問題
 
-- 無網路：WSS/TLS、fetch_vms、refresh、真實 link.register
-  都還沒接（下一里程碑）。
-- `platform` 欄位沿用 Spike 的 `"linux"`（未解問題，見
-  `../README.md` 第 3 節），真實連線時需實測。
-- JSON 組裝用 snprintf 模板，呼叫端需保證欄位不含 `"`/`\`
-  （node_id/display_name 來源受控）；JSON 解析尚未實作，
-  control 回覆與 chat NDJSON 解析在後續里程碑（預計 jansson）。
-- 隨機數來源未接：協議核心由呼叫端供應私鑰，Vita 端需接
-  `sceKernelGetRandomNumber` 或 mbedtls CTR-DRBG。
-- 自帶加密原語非 constant-time（見選型說明）。
+- **未連真實伺服器驗證**：refresh/fetch_vms/wake/WSS/register
+  的欄位與流程依 `../README.md` 協議地圖與官方 SDK Linux
+  client 對照實作，假伺服器測試通過，但真實回應格式
+  （尤其 chat NDJSON）尚未實測。
+- `link.register` 的 `platform` 沿用 `"linux"`（`muse_proto.c`
+  寫死）：Vita 應填什麼未明載，真實連線時需實測；
+  `model_id` 為 `muse-gadget-vita`、`display_name` 為
+  `PS Vita`，同屬推斷。
+- 空 `commands_v2` 是否可註冊/聊天未明載，待實測。
+- per-VM bearer 有效期、`vm_ws_url` 與 `noise_host` 的確切
+  關係未明載；本實作依 Linux client 用 `noise_host` +
+  `vm_id` 組 WSS URL，bearer 失效靠 401 重新 fetch。
+- SDK token（`ux0:/data/muse/sdk_token`）為可選，存在時
+  refresh 會帶上；是否必要未明載。
+- 憑證在 `ux0:` 為明文，其他 homebrew 可讀（公開發行前需
+  揭露；VPK 絕不內含任何人的 token）。
+- Vita 時鐘正確性影響 TLS 驗證與 token 年齡判斷；
+  `muse_now_unix` 以本地時間欄位近似（token 年齡用途），
+  TLS 由 mbedtls 自行取時。時區偏移可能讓 refresh 提早/
+  延後，最壞情況多一次 refresh 或 401 後強制 refresh。
+- 自帶 AES 非 constant-time；Noise 靜態金鑰每連線新產生、
+  不 pin 伺服器金鑰（與官方 client 相同）。
+- 重組緩衝上限 1 MiB、control 訊息 256 KiB、WS 訊息
+  128 KiB；多 chunk 假設依序到達、同時只重組一則。
+- suspend/resume 後的連線恢復未實測（預期 socket 錯誤 →
+  backoff 重連）。
+- UI 與 worker thread 共享 detail 字串未加鎖（顯示用途，
+  最壞情況一幀亂碼）。
 
 ## 下一步
 
-1. 配對移轉：在 Pi/Linux 用官方 client 配對，identity.json +
-   pairing.json 傳到 Vita `ux0:/data/muse/`（Pi 端 client 停用）。
-2. 里程碑 2：mbedtls TLS + wslay WSS + Noise 握手上實機，
-   完成 link.register 並收到回覆。
-3. 里程碑 3：chat NDJSON 串流 + 最小聊天 UI。
+1. 配對移轉：Pi/Linux 官方 client 配對後，把 identity.json +
+   pairing.json（+ 選用 sdk_token）傳到 Vita
+   `ux0:/data/muse/`，Pi 端 client 停用（同一身分只能一台
+   在線），實機驗證狀態機走到 idle。
+2. 里程碑 3：chat NDJSON 串流 + 最小聊天 UI（IME 輸入）。
