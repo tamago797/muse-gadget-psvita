@@ -1,10 +1,11 @@
 /*
- * Muse Gadget for PS Vita - Phase 3 milestone 1 self-test app.
+ * Muse Gadget for PS Vita - Phase 3 milestone 2.
  *
- * Runs the C protocol core self-tests on-device (Noise XX handshake
- * interop, transport, framing, envelope, control codec, token proof)
- * and reports whether ux0:/data/muse/pairing.json exists (existence
- * only; contents are never read or shown). No network yet.
+ * Boot: protocol self-tests (8 checks, as milestone 1), then the
+ * link state machine runs on a worker thread: refresh -> fetch_vms
+ * -> WSS -> Noise -> link.register -> idle. Without
+ * ux0:/data/muse/pairing.json it stays in "unpaired" and never
+ * touches the network. Token values are never displayed.
  * START exits.
  */
 #include <stdio.h>
@@ -15,6 +16,13 @@
 #include <vita2d.h>
 #include "muse_crypto.h"
 #include "muse_proto.h"
+#include "muse_link.h"
+#include "muse_platform.h"
+#include "muse_transport.h"
+#include <psp2/kernel/threadmgr.h>
+#include <psp2/net/net.h>
+#include <psp2/net/netctl.h>
+#include <psp2/sysmodule.h>
 
 #define MAX_RESULTS 16
 static char results[MAX_RESULTS][64];
@@ -122,17 +130,54 @@ static void run_self_tests(void) {
     (void)b;
 }
 
-static int pairing_exists(void) {
-    SceUID fd = sceIoOpen("ux0:/data/muse/pairing.json", SCE_O_RDONLY, 0);
-    if (fd < 0) return 0;
-    sceIoClose(fd);
-    return 1;
+
+static muse_transport *tls_factory(void *ctx) {
+    (void)ctx;
+    return muse_tls_transport_create(NULL);
 }
+static void tls_destroy(void *ctx, muse_transport *t) {
+    (void)ctx;
+    muse_tls_transport_destroy(t);
+}
+
+static volatile int link_stop = 0;
+static muse_link *g_link = NULL;
+
+static int link_thread(SceSize args, void *argp) {
+    (void)args; (void)argp;
+    while (!link_stop) {
+        int wait = muse_link_step(g_link);
+        if (wait > 0) muse_sleep_ms(wait > 500 ? 500 : wait);
+        else muse_sleep_ms(10);
+    }
+    return 0;
+}
+
+static char net_mem[1024 * 1024];
 
 int main(int argc, char *argv[]) {
     (void)argc; (void)argv;
     run_self_tests();
-    int paired = pairing_exists();
+
+    sceSysmoduleLoadModule(SCE_SYSMODULE_NET);
+    SceNetInitParam net_param = {net_mem, sizeof(net_mem), 0};
+    sceNetInit(&net_param);
+    sceNetCtlInit();
+    muse_ensure_dir("ux0:/data");
+    muse_ensure_dir("ux0:/data/muse");
+
+    muse_link_config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.state_dir = "ux0:/data/muse";
+    cfg.factory = tls_factory;
+    cfg.destroy = tls_destroy;
+    cfg.display_name = "PS Vita";
+    cfg.version = "0.2.0";
+    cfg.timeout_ms = 15000;
+    g_link = muse_link_create(&cfg);
+    SceUID thid = sceKernelCreateThread("muse_link", link_thread,
+                                        0x10000100, 0x40000, 0, 0, NULL);
+    if (thid >= 0) sceKernelStartThread(thid, 0, NULL);
 
     vita2d_init();
     vita2d_set_clear_color(RGBA8(0x10, 0x10, 0x18, 0xFF));
@@ -147,30 +192,42 @@ int main(int argc, char *argv[]) {
         vita2d_start_drawing();
         vita2d_clear_screen();
         vita2d_draw_rectangle(0, 0, 960, 8, RGBA8(0x8B, 0x5C, 0xF6, 0xFF));
-        vita2d_pgf_draw_text(font, 60, 80, RGBA8(0xFF,0xFF,0xFF,0xFF), 1.4f,
-                             "Muse Gadget - Phase 3 self-test");
-        char line[96];
-        snprintf(line, sizeof(line), "%d/%d passed", nresults - nfail, nresults);
-        vita2d_pgf_draw_text(font, 60, 125,
+        vita2d_pgf_draw_text(font, 60, 70, RGBA8(0xFF,0xFF,0xFF,0xFF), 1.4f,
+                             "Muse Gadget");
+        char line[192];
+        snprintf(line, sizeof(line), "self-test: %d/%d passed",
+                 nresults - nfail, nresults);
+        vita2d_pgf_draw_text(font, 60, 115,
                              nfail ? RGBA8(0xF8,0x71,0x71,0xFF)
                                    : RGBA8(0x4A,0xDE,0x80,0xFF),
-                             1.1f, line);
-        for (int i = 0; i < nresults; i++) {
-            int ok = results[i][0] == 'P';
-            vita2d_pgf_draw_text(font, 60, 175 + i * 34,
-                                 ok ? RGBA8(0xD1,0xD5,0xDB,0xFF)
-                                    : RGBA8(0xF8,0x71,0x71,0xFF),
-                                 0.95f, results[i]);
+                             1.0f, line);
+        muse_link_state st = g_link ? muse_link_get_state(g_link)
+                                    : MUSE_LINK_UNPAIRED;
+        snprintf(line, sizeof(line), "state: %s",
+                 muse_link_state_name(st));
+        vita2d_pgf_draw_text(font, 60, 175, RGBA8(0xFF,0xFF,0xFF,0xFF),
+                             1.2f, line);
+        if (g_link && muse_link_detail(g_link)[0])
+            vita2d_pgf_draw_text(font, 60, 220,
+                                 RGBA8(0xC4,0xB5,0xFD,0xFF), 0.95f,
+                                 muse_link_detail(g_link));
+        if (g_link && muse_link_node_id(g_link)[0]) {
+            snprintf(line, sizeof(line), "node: %s",
+                     muse_link_node_id(g_link));
+            vita2d_pgf_draw_text(font, 60, 265,
+                                 RGBA8(0x9C,0xA3,0xAF,0xFF), 0.95f, line);
         }
-        vita2d_pgf_draw_text(font, 60, 175 + nresults * 34 + 16,
-                             RGBA8(0xC4,0xB5,0xFD,0xFF), 0.95f,
-                             paired ? "pairing.json: found"
-                                    : "pairing.json: not found (expected)");
-        vita2d_pgf_draw_text(font, 60, 505, RGBA8(0x9C,0xA3,0xAF,0xFF), 0.9f,
-                             "START to exit");
+        if (st == MUSE_LINK_UNPAIRED)
+            vita2d_pgf_draw_text(font, 60, 330,
+                                 RGBA8(0xD1,0xD5,0xDB,0xFF), 0.95f,
+                                 "not paired: put pairing.json in "
+                                 "ux0:/data/muse/");
+        vita2d_pgf_draw_text(font, 60, 505, RGBA8(0x9C,0xA3,0xAF,0xFF),
+                             0.9f, "START to exit");
         vita2d_end_drawing();
         vita2d_swap_buffers();
     }
+    link_stop = 1;
     vita2d_free_pgf(font);
     vita2d_fini();
     sceKernelExitProcess(0);
