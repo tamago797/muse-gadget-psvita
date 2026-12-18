@@ -2,9 +2,9 @@
 
 > 將 **PlayStation Vita (PS Vita)** 打造成支援 **Meta Muse AI / Muse Gadgets** 生態系的原生自製裝置（Homebrew Client），並透過 **GitHub** 進行版本管理、自動化編譯（`.vpk`）與 Release 部署的專案藍圖與實作指南。
 
-> **狀態：Phase 4 完成，v0.40.0 全功能實機驗證（2026-12-19，PCH-2000 / 3.65 Ensō）。** Vita 原生 C client（`phase3/vita-client/`）已實機打通 token refresh → fetch_vms → WSS → Noise XX → link.register → 聊天串流。功能：深色聊天 UI、Vita IME 中文輸入、快捷鍵（△ 今日摘要 / □ 待辦提醒 / × 天氣 / L 股價（0050 優先）/ R 清除對話 / ○ IME）、按住 SELECT push-to-talk 語音輸入、回覆 TTS 語音播放（全走 Muse 原生語音通道，無第三方 STT/TTS、無需自備 key）、START 乾淨退出。配對用 `tools/windows-pairing/`（Windows 11 BLE 配對工具）在 PC 上配對後把 `identity.json` + `pairing.json` + `sdk_token` 放到 Vita `ux0:/data/muse/`（Vita 無 BLE，無法直接與 Muse app 配對；憑證明文存放於記憶卡，請自行保管）。
+> **狀態：Phase 4 完成，00.51 全功能實機驗證（2026-12-19，PCH-2000 / 3.65 Ensō）。** Vita 原生 C client（`phase3/vita-client/`）已實機打通 token refresh → fetch_vms → WSS → Noise XX → link.register → 聊天串流。00.50 起 UI 改版為 PSP 版風格：淺藍白漸層、大尺寸 Muse 角色、星芒閃爍、聆聽波形、LiveArea ICON 用 Muse 大頭照。功能：Vita IME 中文輸入、快捷鍵（△ 今日摘要 / SELECT 待辦提醒 / × 天氣 / L 股價（0050 優先）/ □ 清除對話 / ○ IME）、按住 R push-to-talk 語音輸入（比照 PSP 版 Hold R to talk）、回覆 TTS 語音播放（全走 Muse 原生語音通道，無第三方 STT/TTS、無需自備 key）、START 乾淨退出。配對用 `tools/windows-pairing/`（Windows 11 BLE 配對工具）在 PC 上配對後把 `identity.json` + `pairing.json` + `sdk_token` 放到 Vita `ux0:/data/muse/`（Vita 無 BLE，無法直接與 Muse app 配對；憑證明文存放於記憶卡，請自行保管）。
 >
-> **已知限制**：`phase3/vita-client/cacert.pem`（CA bundle）與 `phase3/vita-client/third_party/jansson/src/dtoa.c` 兩個大檔、以及 `.github/workflows/` 更新尚待從 Raspberry Pi 補推；在補推前 fresh clone 暫時無法直接 build vita-client（需自行補上這兩個檔案，來源見 `phase3/vita-client/README.md`）。
+> **已知限制**：`phase3/vita-client/cacert.pem`（CA bundle）與 `phase3/vita-client/third_party/jansson/src/dtoa.c` 兩個大檔、`phase3/vita-client/assets/hatch.jpg`（角色/ICON 產圖原圖，`tools/gen_assets.py` 需要）、以及 `.github/workflows/` 更新尚待從 Raspberry Pi 補推；在補推前 fresh clone 暫時無法直接 build vita-client（需自行補上這兩個檔案，來源見 `phase3/vita-client/README.md`）。
 > Repository：https://github.com/tamago797/muse-gadget-psvita
 
 ---

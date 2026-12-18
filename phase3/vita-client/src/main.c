@@ -30,6 +30,7 @@
 #include <psp2/audioout.h>
 #include "../third_party/minimp3/minimp3.h"
 #include <stdlib.h>
+#include <math.h>
 
 #define MAX_RESULTS 16
 static char results[MAX_RESULTS][64];
@@ -391,7 +392,7 @@ static void ime_start(void) {
 }
 
 /* ------------------------------------------------ voice (00.40)
- * Push-to-talk: hold SELECT, built-in mic 16 kHz S16 mono
+ * Push-to-talk: hold R, built-in mic 16 kHz S16 mono
  * (official microphone sample parameters), release to send as a
  * WAV voice note via muse_link_send_voice (output_modality
  * "voice"); the spoken reply arrives as MUSE_CHAT_AUDIO (TTS
@@ -405,6 +406,7 @@ static int16_t *voice_pcm = NULL;
 static int voice_samples = 0;
 static int voice_port = -1;
 static int voice_recording = 0;
+static float voice_level = 0.0f; /* 0..1, for waveform bars */
 
 static void voice_log(const char *msg) {
     char line[256];
@@ -437,7 +439,7 @@ static void voice_record_start(void) {
     voice_recording = 1;
     voice_log("record start");
     snprintf(status_line, sizeof(status_line),
-             "錄音中…放開 SELECT 送出");
+             "錄音中…放開 R 送出");
 }
 static void voice_record_pump(void) {
     if (!voice_recording) return;
@@ -447,6 +449,17 @@ static void voice_record_pump(void) {
         if (sceAudioInInput(voice_port,
                             voice_pcm + voice_samples) != 0)
             return;
+        {
+            double acc = 0;
+            for (int k = 0; k < VOICE_GRAIN; k++) {
+                double v = voice_pcm[voice_samples + k] / 32768.0;
+                acc += v * v;
+            }
+            float rms = (float)sqrt(acc / VOICE_GRAIN);
+            float lvl = rms * 4.0f;
+            if (lvl > 1.0f) lvl = 1.0f;
+            voice_level = voice_level * 0.6f + lvl * 0.4f;
+        }
         voice_samples += VOICE_GRAIN;
     }
 }
@@ -619,6 +632,70 @@ static void send_user_text(const char *text) {
     status_line[0] = 0;
 }
 
+
+/* ------------------------------------------------ soft UI (00.50)
+ * PSP-gadget-inspired layout: near-white to pale-blue gradient,
+ * lots of air, small status top-left with a coloured square, the
+ * Muse character large centre-right when idle, smaller at the
+ * left while listening/answering with text or waveform on the
+ * right. Character texture: app0:/avatar.png (tools/gen_assets.py
+ * flood-fills the white background of assets/hatch.jpg). */
+static vita2d_texture *avatar_tex = NULL;
+static float avatar_x = 560.0f, avatar_h = 430.0f; /* animated */
+static unsigned long frame_no = 0;
+static float wave_hist[28];
+
+static unsigned int lerp_color(unsigned int a, unsigned int b, float t) {
+    int r = (int)((a & 0xFF) + ((int)(b & 0xFF) - (int)(a & 0xFF)) * t);
+    int g = (int)(((a >> 8) & 0xFF) +
+                  ((int)((b >> 8) & 0xFF) - (int)((a >> 8) & 0xFF)) * t);
+    int bl = (int)(((a >> 16) & 0xFF) +
+                   ((int)((b >> 16) & 0xFF) - (int)((a >> 16) & 0xFF)) * t);
+    return RGBA8(r, g, bl, 0xFF);
+}
+static void draw_background(void) {
+    for (int y = 0; y < 544; y += 8)
+        vita2d_draw_rectangle(0, (float)y, 960, 8,
+            lerp_color(RGBA8(0xFD,0xFE,0xFF,0xFF),
+                       RGBA8(0xD6,0xE8,0xFA,0xFF), y / 544.0f));
+    /* faint hand-drawn sparkles, twinkling out of phase */
+    static const int sp[14][3] = {
+        {90,90,10},{210,160,7},{330,80,12},{450,190,7},{120,300,8},
+        {260,420,10},{420,470,7},{860,90,11},{910,240,7},{780,150,6},
+        {60,470,7},{520,90,6},{700,480,9},{380,300,6}};
+    for (int i = 0; i < 14; i++) {
+        float tw = 0.5f + 0.5f * sinf(frame_no * 0.045f + i * 1.7f);
+        int a = 40 + (int)(110 * tw);
+        unsigned int c = RGBA8(0x9D, 0xB8, 0xE8, a);
+        float x = sp[i][0], y = sp[i][1], r = sp[i][2] * (0.7f + 0.3f * tw);
+        vita2d_draw_line(x - r, y, x + r, y, c);
+        vita2d_draw_line(x, y - r, x, y + r, c);
+        vita2d_draw_line(x - r * 0.45f, y - r * 0.45f,
+                         x + r * 0.45f, y + r * 0.45f, c);
+        vita2d_draw_line(x - r * 0.45f, y + r * 0.45f,
+                         x + r * 0.45f, y - r * 0.45f, c);
+    }
+}
+static void draw_avatar(float target_x, float target_h) {
+    avatar_x += (target_x - avatar_x) * 0.08f;
+    avatar_h += (target_h - avatar_h) * 0.08f;
+    if (!avatar_tex) return;
+    float bob = sinf(frame_no * 0.03f) * 5.0f;
+    float breathe = 1.0f + sinf(frame_no * 0.03f) * 0.008f;
+    float h = avatar_h * breathe;
+    float w = h * 429.0f / 512.0f;
+    vita2d_draw_texture_scale(avatar_tex, avatar_x - w / 2,
+                              500.0f - h + bob, w / 429.0f, h / 512.0f);
+}
+static void draw_rounded_bar(float x, float y, float w, float h,
+                             unsigned int c) {
+    float r = w / 2;
+    if (h < w) r = h / 2;
+    vita2d_draw_rectangle(x, y + r, w, h - 2 * r, c);
+    vita2d_draw_fill_circle(x + r, y + r, r, c);
+    vita2d_draw_fill_circle(x + r, y + h - r, r, c);
+}
+
 int main(int argc, char *argv[]) {
     (void)argc; (void)argv;
     msgs = calloc(MAX_MSGS, sizeof(chat_msg));
@@ -646,7 +723,7 @@ int main(int argc, char *argv[]) {
     cfg.factory = tls_factory;
     cfg.destroy = tls_destroy;
     cfg.display_name = "PS Vita";
-    cfg.version = "0.4.0";
+    cfg.version = "0.5.1";
     cfg.timeout_ms = 15000;
     g_link = muse_link_create(&cfg);
     SceUID thid = sceKernelCreateThread("muse_link", link_thread,
@@ -654,7 +731,8 @@ int main(int argc, char *argv[]) {
     if (thid >= 0) sceKernelStartThread(thid, 0, NULL);
 
     vita2d_init();
-    vita2d_set_clear_color(RGBA8(0x10, 0x10, 0x18, 0xFF));
+    avatar_tex = vita2d_load_PNG_file("app0:/avatar.png");
+    vita2d_set_clear_color(RGBA8(0xE8, 0xF1, 0xFB, 0xFF));
     vita2d_system_pgf_config font_cfgs[2] = {
         {SCE_FONT_LANGUAGE_CHINESE, in_cjk_group},
         {SCE_FONT_LANGUAGE_LATIN, in_latin_group},
@@ -768,20 +846,21 @@ int main(int argc, char *argv[]) {
              * duplicates. */
             if (pressed & SCE_CTRL_TRIANGLE)
                 send_user_text("今日摘要");
-            if (pressed & SCE_CTRL_SQUARE)
+            if (pressed & SCE_CTRL_SELECT)
                 send_user_text("待辦提醒");
             if (pressed & SCE_CTRL_CROSS)
                 send_user_text("天氣如何？");
             if (pressed & SCE_CTRL_LTRIGGER)
                 send_user_text("股價如何？先顯示 0050 元大台灣50");
-            if ((pressed & SCE_CTRL_RTRIGGER) && !waiting_reply) {
+            if ((pressed & SCE_CTRL_SQUARE) && !waiting_reply) {
                 nmsgs = 0;
                 scroll_px = 0;
                 snprintf(status_line, sizeof(status_line),
                          "對話已清除");
             }
-            /* push-to-talk: hold SELECT to record, release to send */
-            if (pad.buttons & SCE_CTRL_SELECT) {
+            /* push-to-talk: hold R to record, release to send
+             * (like the PSP client's Hold R to talk) */
+            if (pad.buttons & SCE_CTRL_RTRIGGER) {
                 if (!voice_recording) voice_record_start();
                 voice_record_pump();
             } else if (voice_recording) {
@@ -799,7 +878,7 @@ int main(int argc, char *argv[]) {
                 if (touch_prev_y >= 0) {
                     scroll_px += ty - touch_prev_y;
                     if (scroll_px < 0) scroll_px = 0;
-                } else if (ty > 490) {
+                } else if (ty > 500) {
                     ime_start();
                 }
                 touch_prev_y = ty;
@@ -814,96 +893,140 @@ int main(int argc, char *argv[]) {
             muse_link_snapshot(g_link, &st, detail, sizeof(detail),
                                node, sizeof(node));
 
+        frame_no++;
         vita2d_start_drawing();
         vita2d_clear_screen();
-        /* status bar */
-        vita2d_draw_rectangle(0, 0, 960, 44, RGBA8(0x1E, 0x1B, 0x2E, 0xFF));
-        vita2d_draw_rectangle(0, 44, 960, 3, RGBA8(0x8B, 0x5C, 0xF6, 0xFF));
-        char line[320];
-        snprintf(line, sizeof(line), "Muse Gadget  %s%s%s",
-                 muse_link_state_name(st),
-                 node[0] ? "  " : "", node);
-        vita2d_pgf_draw_text(font, 16, 30,
-                             st == MUSE_LINK_IDLE
-                                 ? RGBA8(0x4A,0xDE,0x80,0xFF)
-                                 : RGBA8(0xFF,0xFF,0xFF,0xFF),
-                             0.95f, line);
-        snprintf(line, sizeof(line), "self-test %d/%d",
-                 nresults - nfail, nresults);
-        vita2d_pgf_draw_text(font, 800, 30,
-                             nfail ? RGBA8(0xF8,0x71,0x71,0xFF)
-                                   : RGBA8(0x9C,0xA3,0xAF,0xFF),
-                             0.8f, line);
-        if (detail[0] && st != MUSE_LINK_IDLE)
-            vita2d_pgf_draw_text(font, 16, 68,
-                                 RGBA8(0xC4,0xB5,0xFD,0xFF), 0.75f, detail);
+        draw_background();
 
-        /* messages: compute total height, draw bottom-anchored */
-        const float scale = 0.95f;
-        const int line_h = 26;
-        const int top = 56, bottom = 492;
-        static int msg_lines[MAX_MSGS];
-        int total_h = 0;
-        for (int i = 0; i < nmsgs; i++) {
-            msg_lines[i] = wrap_text(font, scale, msgs[i].text, 620);
-            total_h += msg_lines[i] * line_h + 18;
+        /* status top-left: coloured square + small label */
+        const char *status_label;
+        unsigned int status_color;
+        switch (st) {
+        case MUSE_LINK_IDLE:
+            status_label = "Connected";
+            status_color = RGBA8(0x3D,0xC9,0x6B,0xFF); break;
+        case MUSE_LINK_REFRESH:
+        case MUSE_LINK_FETCH_VMS:
+            status_label = "Joining Wi-Fi";
+            status_color = RGBA8(0x4A,0x90,0xD9,0xFF); break;
+        case MUSE_LINK_CONNECT_WS:
+        case MUSE_LINK_NOISE:
+        case MUSE_LINK_REGISTER:
+            status_label = "Connecting";
+            status_color = RGBA8(0x4A,0x90,0xD9,0xFF); break;
+        case MUSE_LINK_UNPAIRED:
+        case MUSE_LINK_INVALID_PAIRING:
+        case MUSE_LINK_UNPAIRED_REMOTE:
+            status_label = "Not paired";
+            status_color = RGBA8(0x9A,0xA3,0xAF,0xFF); break;
+        default:
+            status_label = muse_link_state_name(st);
+            status_color = RGBA8(0xE8,0x8A,0x4A,0xFF); break;
         }
-        if (waiting_reply) total_h += line_h + 18;
-        int y = bottom - total_h + scroll_px;
-        if (y > top) y = top;
-        for (int i = 0; i < nmsgs; i++) {
-            int nl = wrap_text(font, scale, msgs[i].text, 620);
-            int bh = nl * line_h + 12;
-            int bw = 0;
-            for (int j = 0; j < nl; j++) {
-                int w = vita2d_pgf_text_width(font, scale, wrap_lines[j]);
-                if (w > bw) bw = w;
+        vita2d_draw_rectangle(28, 26, 14, 14, status_color);
+        vita2d_pgf_draw_text(font, 52, 40,
+                             RGBA8(0x5A,0x6B,0x7D,0xFF), 0.85f,
+                             status_label);
+        if (detail[0] && st != MUSE_LINK_IDLE)
+            vita2d_pgf_draw_text(font, 28, 66,
+                                 RGBA8(0x8A,0x97,0xA8,0xFF), 0.7f, detail);
+        if (nfail) {
+            char line[64];
+            snprintf(line, sizeof(line), "self-test %d/%d",
+                     nresults - nfail, nresults);
+            vita2d_pgf_draw_text(font, 800, 40,
+                                 RGBA8(0xD9,0x4A,0x4A,0xFF), 0.8f, line);
+        }
+
+        /* mode: listening / answering / idle hero */
+        int has_reply = nmsgs > 0 && !msgs[nmsgs - 1].from_user;
+        int answering = waiting_reply || has_reply;
+        if (voice_recording) {
+            draw_avatar(210, 340);
+            vita2d_pgf_draw_text(font, 420, 210,
+                                 RGBA8(0x3A,0x44,0x52,0xFF), 1.15f,
+                                 "Listening");
+            memmove(&wave_hist[0], &wave_hist[1],
+                    sizeof(float) * 27);
+            wave_hist[27] = voice_level;
+            for (int i = 0; i < 28; i++) {
+                float lv = wave_hist[i];
+                float bh = 14 + lv * 130;
+                if (bh < 14) bh = 14;
+                draw_rounded_bar(424 + i * 18, 320 - bh / 2, 11, bh,
+                                 RGBA8(0xF2,0x8A,0x7A,0xFF));
             }
-            bw += 24;
-            if (bw > 660) bw = 660;
-            int bx = msgs[i].from_user ? 960 - 16 - bw : 16;
-            if (y + bh > top && y < bottom) {
-                vita2d_draw_rectangle(
-                    (float)bx, (float)y, (float)bw, (float)bh,
-                    msgs[i].from_user ? RGBA8(0x5B,0x3E,0xB8,0xFF)
-                                      : RGBA8(0x26,0x26,0x36,0xFF));
-                for (int j = 0; j < nl; j++) {
-                    int ly = y + 22 + j * line_h;
-                    if (ly > top && ly < bottom + line_h)
+            vita2d_pgf_draw_text(font, 420, 400,
+                                 RGBA8(0x8A,0x97,0xA8,0xFF), 0.8f,
+                                 "放開 R 送出");
+        } else if (answering) {
+            draw_avatar(185, 330);
+            /* latest user question, small and grey */
+            for (int i = nmsgs - 1; i >= 0; i--) {
+                if (msgs[i].from_user) {
+                    int nl = wrap_text(font, 0.8f, msgs[i].text, 540);
+                    for (int j = 0; j < nl && j < 2; j++)
                         vita2d_pgf_draw_text(
-                            font, bx + 12, ly,
-                            RGBA8(0xFF,0xFF,0xFF,0xFF), scale,
+                            font, 372, 96 + j * 24,
+                            RGBA8(0x8A,0x97,0xA8,0xFF), 0.8f,
+                            wrap_lines[j]);
+                    break;
+                }
+            }
+            vita2d_pgf_draw_text(font, 372, 156,
+                                 RGBA8(0x5A,0x6B,0x7D,0xFF), 0.9f,
+                                 "Muse");
+            if (has_reply) {
+                int nl = wrap_text(font, 0.98f,
+                                   msgs[nmsgs - 1].text, 540);
+                const int line_h = 33, top = 186, bottom = 496;
+                int total = nl * line_h;
+                int y = top;
+                if (total > bottom - top) y = bottom - total;
+                y += scroll_px;
+                if (y > top) y = top;
+                if (total > bottom - top && y < bottom - total)
+                    y = bottom - total;
+                for (int j = 0; j < nl; j++) {
+                    int ly = y + j * line_h;
+                    if (ly >= top && ly <= bottom)
+                        vita2d_pgf_draw_text(
+                            font, 372, ly,
+                            RGBA8(0x33,0x3B,0x47,0xFF), 0.98f,
                             wrap_lines[j]);
                 }
             }
-            y += bh + 6;
+            if (waiting_reply) {
+                int dots = (int)(frame_no / 18) % 4;
+                char line[32] = "思考中";
+                for (int i = 0; i < dots; i++)
+                    strcat(line, "・");
+                vita2d_pgf_draw_text(font, 372, 470,
+                                     RGBA8(0x8A,0x97,0xA8,0xFF),
+                                     0.85f, line);
+            }
+        } else {
+            draw_avatar(600, 440);
+            if (st == MUSE_LINK_IDLE)
+                vita2d_pgf_draw_text(font, 64, 250,
+                                     RGBA8(0x5A,0x6B,0x7D,0xFF), 1.0f,
+                                     "嗨，我是 Muse");
+            else if (st == MUSE_LINK_UNPAIRED)
+                vita2d_pgf_draw_text(font, 64, 250,
+                                     RGBA8(0x5A,0x6B,0x7D,0xFF), 0.9f,
+                                     "not paired: put pairing.json in "
+                                     "ux0:/data/muse/");
         }
-        if (voice_recording)
-            vita2d_pgf_draw_text(font, 28, y + 22,
-                                 RGBA8(0xF8,0x71,0x71,0xFF), scale,
-                                 "● 錄音中…");
-        if (waiting_reply && y < bottom)
-            vita2d_pgf_draw_text(font, 28, y + 22,
-                                 RGBA8(0xC4,0xB5,0xFD,0xFF), scale,
-                                 "Muse 思考中…");
-        if (nmsgs == 0 && st == MUSE_LINK_IDLE)
-            vita2d_pgf_draw_text(font, 16, 120,
-                                 RGBA8(0xD1,0xD5,0xDB,0xFF), 0.95f,
-                                 "已連線。○ 輸入、△ 今日摘要，或按住 SELECT 說話");
-        if (st == MUSE_LINK_UNPAIRED)
-            vita2d_pgf_draw_text(font, 16, 120,
-                                 RGBA8(0xD1,0xD5,0xDB,0xFF), 0.95f,
-                                 "not paired: put pairing.json in "
-                                 "ux0:/data/muse/");
 
-        /* bottom bar */
-        vita2d_draw_rectangle(0, 500, 960, 44, RGBA8(0x1E, 0x1B, 0x2E, 0xFF));
-        snprintf(line, sizeof(line), "%s",
-                 status_line[0] ? status_line
-                 : waiting_reply ? "等待回覆…"
-                                 : "○輸入 △摘要 □待辦 ×天氣 L股價 R清除 按住SELECT說話");
-        vita2d_pgf_draw_text(font, 16, 530,
-                             RGBA8(0xD1,0xD5,0xDB,0xFF), 0.85f, line);
+        /* bottom hint / status */
+        {
+            const char *hint = status_line[0] ? status_line
+                : "○輸入 △摘要 SELECT待辦 ×天氣 L股價 □清除 按住R說話";
+            int w = vita2d_pgf_text_width(font, 0.78f, hint);
+            vita2d_pgf_draw_text(font, (960 - w) / 2, 532,
+                                 RGBA8(0x8A,0x97,0xA8,0xFF), 0.78f,
+                                 hint);
+        }
         vita2d_end_drawing();
         /* Common-dialog update must run after the GXM scene ends and
          * before presenting the back buffer. Calling it between
@@ -953,6 +1076,7 @@ int main(int argc, char *argv[]) {
         ime_open = 0;
     }
     vita2d_wait_rendering_done();
+    if (avatar_tex) vita2d_free_texture(avatar_tex);
     vita2d_free_pgf(font);
     vita2d_fini();
     sceKernelExitProcess(0);
