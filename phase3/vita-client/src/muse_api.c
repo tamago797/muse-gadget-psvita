@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define USER_AGENT "musegadget-vita/0.2 (PS Vita; 3.65)"
+#define USER_AGENT "musegadget/0.1.0 (PS Vita; 3.65)"
 
 static void copy_str(char *out, size_t cap, const char *s) {
     snprintf(out, cap, "%s", s ? s : "");
@@ -14,7 +14,11 @@ static void copy_str(char *out, size_t cap, const char *s) {
 void muse_api_vm_session_id(const char *vm_id, const char *vm_url,
                             char *out, size_t cap) {
     out[0] = 0;
-    if (vm_id && *vm_id) { copy_str(out, cap, vm_id); return; }
+    if (vm_id && *vm_id) {
+        if (strlen(vm_id) >= cap) return; /* never truncate an id */
+        copy_str(out, cap, vm_id);
+        return;
+    }
     if (!vm_url) return;
     const char *host = strstr(vm_url, "://");
     if (!host) return;
@@ -31,6 +35,24 @@ void muse_api_vm_session_id(const char *vm_id, const char *vm_url,
     }
     memcpy(out, host, n);
     out[n] = 0;
+}
+
+
+/* Sanitized response-body snippet for diagnostics: printable ASCII,
+ * max 300 chars, any secret occurrence redacted wholesale. */
+static void set_http_error(muse_api_client *api, int status,
+                           const char *body,
+                           const char *secret1, const char *secret2) {
+    char clean[301]; size_t n = 0;
+    if (body) for (const char *c = body; *c && n < 300; c++)
+        clean[n++] = (*c >= 32 && *c < 127) ? *c : '.';
+    clean[n] = 0;
+    const char *secrets[2] = {secret1, secret2};
+    for (int i = 0; i < 2; i++)
+        if (secrets[i] && strlen(secrets[i]) >= 8 &&
+            strstr(clean, secrets[i])) { strcpy(clean, "[redacted]"); break; }
+    snprintf(api->last_error, sizeof(api->last_error),
+             "HTTP %d body: %s", status, clean[0] ? clean : "(empty)");
 }
 
 int muse_api_refresh(muse_api_client *api, muse_pairing *pairing,
@@ -101,6 +123,8 @@ int muse_api_refresh(muse_api_client *api, muse_pairing *pairing,
         muse_http_response_free(&resp);
         return -1; /* 200 but no tokens: do not overwrite credentials */
     }
+    if (status != 200)
+        set_http_error(api, status, resp.body, sdk_token, raw);
     muse_http_response_free(&resp);
     return status;
 }
@@ -108,7 +132,7 @@ int muse_api_refresh(muse_api_client *api, muse_pairing *pairing,
 int muse_api_fetch_vms(muse_api_client *api, muse_pairing *pairing,
                        muse_vm *vms, int max_vms, int *http_status_out) {
     if (http_status_out) *http_status_out = 0;
-    char root[256], url[512], auth[1200];
+    char root[256], url[512], auth[4096];
     muse_pairing_api_root(pairing, root, sizeof(root));
     snprintf(url, sizeof(url), "%s/fetch_vms", root);
     snprintf(auth, sizeof(auth), "Bearer %s",
@@ -129,6 +153,9 @@ int muse_api_fetch_vms(muse_api_client *api, muse_pairing *pairing,
     }
     if (http_status_out) *http_status_out = resp.status;
     if (resp.status != 200 || !resp.body) {
+        if (resp.status != 200)
+            set_http_error(api, resp.status, resp.body,
+                           muse_pairing_access_token(pairing), NULL);
         muse_http_response_free(&resp);
         return -1;
     }
@@ -154,6 +181,11 @@ int muse_api_fetch_vms(muse_api_client *api, muse_pairing *pairing,
             url_v = json_object_get(entry, "vm_url");
         json_t *tok_v = json_object_get(entry, "vm_auth_token");
         if (!json_is_string(url_v) || !json_is_string(tok_v)) continue;
+        if (!*json_string_value(url_v) || !*json_string_value(tok_v))
+            continue; /* official: keep only entries with url+token */
+        if (strlen(json_string_value(tok_v)) >=
+            sizeof(((muse_vm *)0)->vm_auth_token))
+            continue; /* never send a truncated bearer */
         muse_vm *vm = &vms[count];
         memset(vm, 0, sizeof(*vm));
         json_t *id_v = json_object_get(entry, "vm_id");
@@ -186,7 +218,7 @@ int muse_api_choose_vm(const muse_vm *vms, int count,
 
 int muse_api_wake(muse_api_client *api, muse_pairing *pairing,
                   const char *vm_id) {
-    char root[256], url[512], auth[1200];
+    char root[256], url[512], auth[4096];
     muse_pairing_api_root(pairing, root, sizeof(root));
     snprintf(url, sizeof(url), "%s/vm/wake", root);
     snprintf(auth, sizeof(auth), "Bearer %s",
@@ -213,6 +245,9 @@ int muse_api_wake(muse_api_client *api, muse_pairing *pairing,
         return 0;
     }
     int status = resp.status;
+    if (status != 200)
+        set_http_error(api, status, resp.body,
+                       muse_pairing_access_token(pairing), NULL);
     muse_http_response_free(&resp);
     return status;
 }
