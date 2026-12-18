@@ -65,7 +65,10 @@ GitHub Actions 的 Artifact 下載解壓後取得）。傳檔二選一：
 
 常見問題：Windows 沒出現磁碟 → 換一條確定能傳資料的線、換 USB 孔，
 或改用 FTP；VitaShell 設定裡 USB 裝置選錯會看到空白/錯誤的磁碟，
-確認選的是目前 `ux0:` 所在的儲存裝置。
+確認選的是目前 `ux0:` 所在的儲存裝置。安裝到約 99% 跳
+`0x8010113D` → `sce_sys/` 下的 PNG 不是 8-bit indexed 格式
+（24-bit truecolour 會被拒）；`tools/gen_icons.py` 已輸出 indexed
+PNG，重新編譯即可。
 
 `.vpk` 是建置產物，不進 git（見根目錄 `.gitignore`）；要散佈時走
 GitHub Release（`v*` tag 觸發 workflow 的 release job）。
