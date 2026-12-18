@@ -9,23 +9,47 @@ if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
   endif()
 endif()
 
+# Muse Gadget Phase 3 milestone 2: network stack + link state machine.
+# Packages (vdpm): libvita2d, mbedtls. jansson is vendored under
+# third_party/ (vdpm build is PIC and vita-elf-create rejects its
+# GOT relocations; vendoring also matches the host test build).
+# wslay/curl-mbedtls evaluated and not used (see README).
+# cacert.pem (Mozilla CA bundle)
+# ships in the VPK as app0:/cacert.pem.
 project(muse_gadget C)
 include("${VITASDK}/share/vita.cmake" REQUIRED)
 
 set(VITA_APP_NAME "Muse Gadget")
 set(VITA_TITLEID  "MUSEV0002")
-set(VITA_VERSION  "00.20")
+set(VITA_VERSION  "00.21")
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -O2")
+include_directories(third_party/jansson/src)
+add_compile_definitions(HAVE_CONFIG_H)
 
+file(GLOB JANSSON_SOURCES third_party/jansson/src/*.c)
 add_executable(${PROJECT_NAME}
+  ${JANSSON_SOURCES}
   src/main.c
   src/muse_crypto.c
   src/muse_proto.c
+  src/muse_platform.c
+  src/muse_store.c
+  src/muse_transport.c
+  src/muse_http.c
+  src/muse_ws.c
+  src/muse_api.c
+  src/muse_link.c
+  src/muse_tls_vita.c
 )
 
 target_link_libraries(${PROJECT_NAME}
   vita2d
+  mbedtls
+  mbedx509
+  mbedcrypto
+  SceNet_stub
+  SceNetCtl_stub
   SceAppMgr_stub
   SceDisplay_stub
   SceGxm_stub
@@ -37,6 +61,7 @@ target_link_libraries(${PROJECT_NAME}
   png
   jpeg
   z
+  pthread
   m
 )
 
@@ -63,5 +88,6 @@ vita_create_vpk(${PROJECT_NAME}.vpk ${VITA_TITLEID} ${PROJECT_NAME}.self
   FILE ${GEN_ASSETS}/sce_sys/livearea/contents/bg.png sce_sys/livearea/contents/bg.png
   FILE ${GEN_ASSETS}/sce_sys/livearea/contents/startup.png sce_sys/livearea/contents/startup.png
   FILE sce_sys/livearea/contents/template.xml sce_sys/livearea/contents/template.xml
+  FILE cacert.pem cacert.pem
 )
 add_dependencies(${PROJECT_NAME}.vpk-vpk gen_icons)
