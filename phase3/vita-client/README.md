@@ -209,3 +209,10 @@ host 與錯誤字串，**不含** token/Authorization）。實機除錯時
 2. 里程碑 3：chat NDJSON 串流 + 最小聊天 UI（IME 輸入）。
 
 > Note (2026-12-18): `cacert.pem` and `third_party/jansson/src/dtoa.c` exceed the Contents-API push size used while the Pi is offline; they are present in the local tree/VPK and will be pushed from the Pi on 2026-12-21. Until then a fresh clone cannot build vita-client.
+
+
+WSS upgrade 非 101 時（00.24+），detail/link.log 會帶 status line、www-authenticate/retry-after/x-* headers 與 body 前 200 字元（sanitized、不含 token）；link.log 另記 vm_count、選到的 vm_id/vm_name、token 長度與 noise_host。
+
+00.25+：link.log 在 fetch_vms/WSS/noise/register/idle 每步前寫 `crumb:` 行；若 app crash（C2-12828-1），貼 link.log 最後幾行即可定位死在哪一步。
+
+00.28+：Noise handshake 每步寫 `Noise diag ...` 到 link.log（msg1 len/send rc、recv rn/text/opcode/close/前 16 bytes hex、read_msg2 rc、msg3 len/send rc）；失敗 detail 寫明哪步（如 `Noise: recv rn=-3 text=0 opcode=8 close=1011 head=`）。msg2 接受 ≥96 bytes（官方允許帶 payload）。
