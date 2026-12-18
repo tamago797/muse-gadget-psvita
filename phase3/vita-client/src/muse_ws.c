@@ -72,6 +72,8 @@ struct muse_ws {
     uint8_t rbuf[8192];
     size_t rstart, rend;
     int closed;
+    int last_opcode;
+    int last_close_code;
 };
 
 static int ws_fill(muse_ws *ws, int timeout_ms) {
@@ -135,7 +137,7 @@ static int ws_send_frame(muse_ws *ws, int opcode, const uint8_t *data,
     if (muse_transport_write_all(ws->t, head, hn, timeout_ms) != 0)
         return MUSE_TPORT_ERR;
     /* masked payload in chunks */
-    uint8_t chunk[4096];
+    static uint8_t chunk[4096]; /* link thread only */
     size_t sent = 0;
     while (sent < len) {
         size_t take = len - sent < sizeof(chunk) ? len - sent : sizeof(chunk);
@@ -148,26 +150,51 @@ static int ws_send_frame(muse_ws *ws, int opcode, const uint8_t *data,
     return 0;
 }
 
+
+/* Append sanitized printable ASCII to dst (diag strings only). */
+static void diag_append(char *dst, size_t cap, const char *s) {
+    size_t n = strlen(dst);
+    for (; *s && n + 1 < cap; s++) {
+        unsigned char c = (unsigned char)*s;
+        dst[n++] = (c >= 0x20 && c < 0x7f) ? (char)c : '.';
+    }
+    dst[n] = 0;
+}
+static void diag_redact(char *dst, const char *secret) {
+    if (secret && *secret && strstr(dst, secret))
+        strcpy(dst, "[redacted]");
+}
+
 muse_ws *muse_ws_connect(muse_transport_factory factory, void *factory_ctx,
                          muse_transport_destroy destroy,
                          const char *url, const char *bearer,
-                         int timeout_ms, int *http_status_out) {
+                         int timeout_ms, int *http_status_out,
+                         char *err_out, size_t err_cap) {
     if (http_status_out) *http_status_out = 0;
+    if (err_out && err_cap) err_out[0] = 0;
     int use_tls, port;
     char host[256], path[1024];
     if (muse_url_parse(url, &use_tls, host, sizeof(host), &port,
-                       path, sizeof(path)) != 0)
+                       path, sizeof(path)) != 0) {
+        if (err_out) snprintf(err_out, err_cap, "bad WSS URL");
         return NULL;
+    }
     muse_transport *t = factory(factory_ctx);
-    if (!t) return NULL;
-    char err[128] = "";
+    if (!t) {
+        if (err_out) snprintf(err_out, err_cap, "no transport");
+        return NULL;
+    }
+    char err[160] = "";
     if (t->connect(t, host, port, use_tls, timeout_ms, err, sizeof(err)) != 0) {
+        if (err_out)
+            snprintf(err_out, err_cap, "%s", err[0] ? err : "connect failed");
         t->close(t);
         if (destroy) destroy(factory_ctx, t);
         return NULL;
     }
     muse_ws *ws = calloc(1, sizeof(*ws));
     if (!ws) { t->close(t); if (destroy) destroy(factory_ctx, t); return NULL; }
+    ws->last_opcode = -1;
     ws->t = t;
     ws->destroy = destroy;
     ws->factory_ctx = factory_ctx;
@@ -177,28 +204,48 @@ muse_ws *muse_ws_connect(muse_transport_factory factory, void *factory_ctx,
     char key_b64[32];
     b64_encode(key_raw, 16, key_b64);
 
-    char req[4096];
-    int n = snprintf(req, sizeof(req),
+    char *req = malloc(8192);
+    if (!req) goto fail;
+    int n = snprintf(req, 8192,
         "GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\n"
         "Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\n"
         "Sec-WebSocket-Version: 13\r\n"
-        "User-Agent: musegadget-vita/0.2\r\n",
+        "User-Agent: musegadget/0.1.0 (PS Vita; 3.65)\r\n",
         path, host, key_b64);
-    if (bearer)
-        n += snprintf(req + n, sizeof(req) - n,
-                      "Authorization: Bearer %s\r\n", bearer);
-    n += snprintf(req + n, sizeof(req) - n, "\r\n");
-    if (n >= (int)sizeof(req) ||
-        muse_transport_write_all(t, (uint8_t *)req, (size_t)n,
-                                 timeout_ms) != 0)
+    if (n >= 0 && n < 8192 && bearer) {
+        int m = snprintf(req + n, 8192 - n,
+                         "Authorization: Bearer %s\r\n", bearer);
+        n = m < 0 ? -1 : n + m;
+    }
+    if (n >= 0 && n < 8192) {
+        int m = snprintf(req + n, 8192 - n, "\r\n");
+        n = m < 0 ? -1 : n + m;
+    }
+    int send_rc = (n < 0 || n >= 8192) ? -1
+        : muse_transport_write_all(t, (uint8_t *)req, (size_t)n,
+                                   timeout_ms);
+    free(req);
+    if (send_rc != 0) {
+        if (err_out) snprintf(err_out, err_cap, "WSS upgrade send failed");
         goto fail;
+    }
 
     char line[2048];
-    if (ws_read_line(ws, line, sizeof(line), timeout_ms) != 0) goto fail;
+    if (ws_read_line(ws, line, sizeof(line), timeout_ms) != 0) {
+        if (err_out) snprintf(err_out, err_cap, "no WSS upgrade response");
+        goto fail;
+    }
     int status = 0;
-    if (sscanf(line, "HTTP/%*d.%*d %d", &status) != 1) goto fail;
+    if (sscanf(line, "HTTP/%*d.%*d %d", &status) != 1) {
+        if (err_out) snprintf(err_out, err_cap, "bad WSS upgrade response");
+        goto fail;
+    }
     if (http_status_out) *http_status_out = status;
+    char status_line[256] = "";
+    diag_append(status_line, sizeof(status_line), line);
     char accept[128] = "";
+    char diag[768] = "";
+    long content_length = -1;
     for (;;) {
         if (ws_read_line(ws, line, sizeof(line), timeout_ms) != 0) goto fail;
         if (line[0] == 0) break;
@@ -209,8 +256,49 @@ muse_ws *muse_ws_connect(muse_transport_factory factory, void *factory_ctx,
         while (*val == ' ' || *val == '\t') val++;
         if (strcasecmp(line, "sec-websocket-accept") == 0)
             snprintf(accept, sizeof(accept), "%s", val);
+        else if (strcasecmp(line, "content-length") == 0)
+            content_length = strtol(val, NULL, 10);
+        if (status != 101 &&
+            (strcasecmp(line, "www-authenticate") == 0 ||
+             strcasecmp(line, "retry-after") == 0 ||
+             strncasecmp(line, "x-", 2) == 0)) {
+            if (diag[0]) diag_append(diag, sizeof(diag), " ");
+            diag_append(diag, sizeof(diag), line);
+            diag_append(diag, sizeof(diag), ": ");
+            diag_append(diag, sizeof(diag), val);
+        }
     }
-    if (status != 101) goto fail;
+    if (status != 101) {
+        /* Capture up to 200 body bytes for diagnosis (sanitized,
+         * bearer-redacted). Short timeout: body is best-effort. */
+        char body[201] = "";
+        size_t want = content_length > 0 && content_length < 200
+                          ? (size_t)content_length : 200;
+        if (content_length != 0) {
+            size_t got = 0;
+            while (got < want) {
+                uint8_t c;
+                if (ws_read_exact(ws, &c, 1, 1000) != 0) break;
+                body[got++] = (char)c;
+                body[got] = 0;
+            }
+        }
+        char clean[201] = "";
+        diag_append(clean, sizeof(clean), body);
+        if (err_out && err_cap) {
+            snprintf(err_out, err_cap, "%s", status_line);
+            if (diag[0]) {
+                diag_append(err_out, err_cap, " | ");
+                diag_append(err_out, err_cap, diag);
+            }
+            if (clean[0]) {
+                diag_append(err_out, err_cap, " | body: ");
+                diag_append(err_out, err_cap, clean);
+            }
+            diag_redact(err_out, bearer);
+        }
+        goto fail;
+    }
     /* verify accept = base64(sha1(key + GUID)) */
     {
         char concat[128];
@@ -247,7 +335,10 @@ int muse_ws_recv(muse_ws *ws, uint8_t *buf, size_t cap, int *is_text,
             return rc == MUSE_WS_CLOSED ? MUSE_WS_CLOSED : MUSE_TPORT_ERR;
         }
         int fin = head[0] & 0x80;
+        int rsv = head[0] & 0x70;
         int opcode = head[0] & 0x0f;
+        ws->last_opcode = opcode;
+        if (rsv) return MUSE_TPORT_ERR; /* no extensions negotiated */
         int masked = head[1] & 0x80;
         uint64_t len = head[1] & 0x7f;
         if (len == 126) {
@@ -264,6 +355,8 @@ int muse_ws_recv(muse_ws *ws, uint8_t *buf, size_t cap, int *is_text,
         }
         if (masked) return MUSE_TPORT_ERR; /* server must not mask */
         if (len > MUSE_WS_MAX_MESSAGE) return MUSE_TPORT_ERR;
+        if (opcode >= 0x8 && (!fin || len > 125))
+            return MUSE_TPORT_ERR; /* control frames: unfragmented, <=125 */
 
         if (opcode == 0x9) { /* ping -> pong */
             uint8_t payload[125];
@@ -282,14 +375,22 @@ int muse_ws_recv(muse_ws *ws, uint8_t *buf, size_t cap, int *is_text,
                 return MUSE_TPORT_ERR;
             continue;
         }
-        if (opcode == 0x8) { /* close */
+        if (opcode == 0x8) { /* close: consume payload, keep code */
+            uint8_t payload[125];
+            if (len && ws_read_exact(ws, payload, (size_t)len,
+                                     timeout_ms) != 0)
+                return MUSE_TPORT_ERR;
+            if (len >= 2)
+                ws->last_close_code = (payload[0] << 8) | payload[1];
             ws->closed = 1;
             return MUSE_WS_CLOSED;
         }
         if (opcode == 0x1 || opcode == 0x2) {
             if (msg_opcode != -1) return MUSE_TPORT_ERR;
             msg_opcode = opcode;
-        } else if (opcode != 0x0) {
+        } else if (opcode == 0x0) {
+            if (msg_opcode == -1) return MUSE_TPORT_ERR;
+        } else {
             return MUSE_TPORT_ERR;
         }
         if (total + len > cap || total + len > MUSE_WS_MAX_MESSAGE)
@@ -314,4 +415,11 @@ void muse_ws_close(muse_ws *ws) {
         if (ws->destroy) ws->destroy(ws->factory_ctx, ws->t);
     }
     free(ws);
+}
+
+int muse_ws_last_opcode(const muse_ws *ws) {
+    return ws ? ws->last_opcode : -1;
+}
+int muse_ws_last_close_code(const muse_ws *ws) {
+    return ws ? ws->last_close_code : 0;
 }

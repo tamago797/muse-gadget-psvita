@@ -216,3 +216,61 @@ WSS upgrade 非 101 時（00.24+），detail/link.log 會帶 status line、www-a
 00.25+：link.log 在 fetch_vms/WSS/noise/register/idle 每步前寫 `crumb:` 行；若 app crash（C2-12828-1），貼 link.log 最後幾行即可定位死在哪一步。
 
 00.28+：Noise handshake 每步寫 `Noise diag ...` 到 link.log（msg1 len/send rc、recv rn/text/opcode/close/前 16 bytes hex、read_msg2 rc、msg3 len/send rc）；失敗 detail 寫明哪步（如 `Noise: recv rn=-3 text=0 opcode=8 close=1011 head=`）。msg2 接受 ≥96 bytes（官方允許帶 payload）。
+
+## Phase 4: chat UI (00.30)
+
+After `connected`, the app is a chat client (main chat):
+
+- **○** (or tap the bottom bar): Vita IME input (Traditional/Simplified
+  Chinese, English, Japanese), Enter sends.
+- **△**: quick-send 「今日摘要」 for a fast smoke test.
+- **↑/↓ or touch drag**: scroll history. **START**: exit.
+
+Protocol (mirrors the official Linux client's `send_and_wait`):
+the worker first opens `POST /chat/subscribe` (service=daemon,
+`Accept: application/x-ndjson`, body `{}`), then posts
+`POST /chat/stream` with
+`{"message":...,"output_modality":"text","device_id":<node_id>}`.
+Reply text arrives on the subscription as NDJSON events
+(`delta.text_append` fragments, `delta.message_done` /
+`message.assistant` final `display_text`, `agent.status` /
+`task.status` for activity/completion); events that arrive before
+the `/chat/stream` acknowledgement are buffered and replayed, and
+replies whose parent is another request are dropped. Deltas append
+to the UI live; errors show in the bottom bar without crashing.
+Chat content is never written to `link.log`.
+
+UI: libvita2d 960×544 dark theme, status bar (state + node id +
+self-test count), user/Muse bubbles with UTF-8 wrapping and
+auto-scroll. Font: Vita system PGF via `vita2d_load_system_pgf`
+(Chinese + Latin groups; falls back to the default PGF), so no
+font file is bundled. UI/worker exchange goes through mutex-guarded
+queues (`muse_link_send_chat` / `muse_link_chat_poll` /
+`muse_link_snapshot`).
+
+Build note: `-Os` is required — at `-O2` the text segment crosses a
+boundary where `vita-elf-create` fails with "segment 1 overlaps".
+
+IME note (00.36): `vita2d_common_dialog_update()` runs every frame
+after `vita2d_end_drawing()` and before `vita2d_swap_buffers()`.
+Calling it inside the vita2d/GXM drawing scene froze the IME on
+00.35. IME lifecycle breadcrumbs (`ime diag ...`: init rc, status
+changes, periodic common-dialog update rc, finished/button, term rc)
+are appended to `ux0:/data/muse/link.log`; typed text is never logged.
+
+## 00.40：快捷鍵 + 語音（2026-12-19）
+
+快捷鍵：△ 今日摘要、□ 待辦提醒、× 天氣、L 股價（prompt 寫明
+先顯示 0050 元大台灣50）、R 清除對話、○ IME、START 退出。
+回合進行中送出會被拒（防連發）。
+
+語音走官方 SDK 原生通道，不需第三方 STT/TTS 或額外 key：
+按住 SELECT 以內建麥克風錄音（16 kHz S16 mono，上限 30 秒），
+放開後以 WAV voice note 送出（`items` base64 file +
+`output_modality:"voice"`，同官方 `send_voice`）；回覆文字照常
+串流顯示，done 後抓 TTS MP3（`GET /api/voice/tts-stream`，
+404 時 legacy `/voice/tts-stream`，同官方 `stream_tts`），
+minimp3（CC0，vendored 自官方 SDK esp32 component）解碼後
+sceAudioOut 播放。錄音只送 Muse，不上傳第三方；本機保留一份
+`ux0:/data/muse/voice.wav` 供驗證。診斷：link.log 的
+`voice diag` / `chat diag tts` 行（不記內容）。

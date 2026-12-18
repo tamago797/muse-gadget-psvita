@@ -31,7 +31,8 @@ typedef struct muse_ws muse_ws;
 muse_ws *muse_ws_connect(muse_transport_factory factory, void *factory_ctx,
                          muse_transport_destroy destroy,
                          const char *url, const char *bearer,
-                         int timeout_ms, int *http_status_out);
+                         int timeout_ms, int *http_status_out,
+                         char *err_out, size_t err_cap);
 
 /* Send one binary message. 0 ok, MUSE_TPORT_ERR failure. */
 int muse_ws_send_binary(muse_ws *ws, const uint8_t *data, size_t len,
@@ -44,6 +45,9 @@ int muse_ws_send_binary(muse_ws *ws, const uint8_t *data, size_t len,
 int muse_ws_recv(muse_ws *ws, uint8_t *buf, size_t cap, int *is_text,
                  int timeout_ms);
 void muse_ws_close(muse_ws *ws); /* sends close frame, frees */
+/* Diagnostics from the last received frame (0 / -1 if none). */
+int muse_ws_last_opcode(const muse_ws *ws);
+int muse_ws_last_close_code(const muse_ws *ws);
 
 #ifdef __cplusplus
 }

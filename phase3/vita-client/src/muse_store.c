@@ -10,6 +10,7 @@ struct muse_pairing {
 };
 
 static const char *get_str(json_t *obj, const char *key) {
+    if (!obj || !key) return NULL;
     json_t *v = json_object_get(obj, key);
     return json_is_string(v) ? json_string_value(v) : NULL;
 }
@@ -36,7 +37,9 @@ static int non_empty(const char *s) {
 
 muse_store_status muse_pairing_parse(const char *json_text,
                                      muse_pairing **out) {
+    if (!out) return MUSE_STORE_INVALID;
     *out = NULL;
+    if (!json_text) return MUSE_STORE_INVALID;
     json_error_t err;
     json_t *root = json_loads(json_text, 0, &err);
     if (!root || !json_is_object(root)) {
@@ -62,7 +65,9 @@ muse_store_status muse_pairing_parse(const char *json_text,
 
 muse_store_status muse_identity_parse(const char *json_text,
                                       muse_identity *out) {
+    if (!out) return MUSE_STORE_INVALID;
     memset(out, 0, sizeof(*out));
+    if (!json_text) return MUSE_STORE_INVALID;
     json_error_t err;
     json_t *root = json_loads(json_text, 0, &err);
     if (!root || !json_is_object(root)) {
@@ -131,29 +136,34 @@ void muse_pairing_free(muse_pairing *p) {
 }
 
 const char *muse_pairing_access_token(const muse_pairing *p) {
-    return get_str(p->root, "access_token");
+    return p ? get_str(p->root, "access_token") : NULL;
 }
 const char *muse_pairing_refresh_token(const muse_pairing *p) {
-    return get_str(p->root, "refresh_token");
+    return p ? get_str(p->root, "refresh_token") : NULL;
 }
 const char *muse_pairing_node_id(const muse_pairing *p) {
-    return get_str(p->root, "node_id");
+    return p ? get_str(p->root, "node_id") : NULL;
 }
 const char *muse_pairing_username(const muse_pairing *p) {
-    const char *s = get_str(p->root, "username");
+    const char *s = p ? get_str(p->root, "username") : NULL;
     return s ? s : "";
 }
 const char *muse_pairing_preferred_vm_id(const muse_pairing *p) {
-    const char *s = get_str(p->root, "preferred_vm_id");
+    const char *s = p ? get_str(p->root, "preferred_vm_id") : NULL;
+    return s ? s : "";
+}
+const char *muse_pairing_sdk_token_hint(const muse_pairing *p) {
+    const char *s = p ? get_str(p->root, "sdk_token_hint") : NULL;
     return s ? s : "";
 }
 int64_t muse_pairing_saved_at(const muse_pairing *p) {
+    if (!p) return 0;
     json_t *v = json_object_get(p->root, "access_token_saved_at");
     return json_is_number(v) ? (int64_t)json_number_value(v) : 0;
 }
 
 void muse_pairing_api_root(const muse_pairing *p, char *out, size_t cap) {
-    const char *v = get_str(p->root, "api_url_v2");
+    const char *v = p ? get_str(p->root, "api_url_v2") : NULL;
     if (!v || !*v ||
         (strcmp(v, "https://api.muse.ai") != 0 &&
          strcmp(v, "https://hatch-api.meta.ai") != 0))
@@ -162,7 +172,7 @@ void muse_pairing_api_root(const muse_pairing *p, char *out, size_t cap) {
 }
 
 void muse_pairing_noise_host(const muse_pairing *p, char *out, size_t cap) {
-    const char *v = get_str(p->root, "noise_host");
+    const char *v = p ? get_str(p->root, "noise_host") : NULL;
     if (!v || strcmp(v, MUSE_DEFAULT_NOISE_HOST) != 0)
         v = MUSE_DEFAULT_NOISE_HOST;
     snprintf(out, cap, "%s", v);
@@ -191,7 +201,8 @@ int muse_pairing_update_tokens(muse_pairing *p, const char *dir,
 
 char *muse_store_load_sdk_token(const char *dir) {
     char *text = NULL;
-    if (load_file(dir, "sdk_token", &text) != MUSE_STORE_OK) return NULL;
+    if (load_file(dir, "sdk_token", &text) != MUSE_STORE_OK || !text)
+        return NULL;
     /* trim whitespace */
     char *start = text;
     while (*start == ' ' || *start == '\t' || *start == '\n' ||

@@ -65,9 +65,13 @@ Muse Link setup service，手機 Muse App 配對後產生
 
 - **App 找不到裝置**（最可能的問題）：Windows 不允許自訂 BLE 廣播
   名稱，廣播的是**電腦名稱**而非 `MuseGadgetXXXXXX`；工具另外廣播了
-  service UUID 和 manufacturer data（0xFFFF）。若 App 只認名稱，
-  就找不到。可試：把電腦改名（設定 → 系統 → 關於 → 重新命名這部電腦）
-  後重開機再試；或等 Pi 開機用官方 Linux client 配對（已驗證路徑）。
+  service UUID 和 manufacturer data（0xFFFF）。先照原電腦名稱試一次，
+  App 若認 service UUID 就不用改名。若找不到，而 App 只認
+  `MuseGadget` 名稱前綴（官方 SDK 說法），把電腦改名為剛好
+  `MuseGadget`（設定 → 系統 → 關於 → 重新命名這部電腦）後重開機再試：
+  不要試圖改成完整的 `MuseGadgetXXXXXX`，那是 16 字元，超過 Windows
+  電腦名稱 15 字元上限。重試時保留 `output/` 不要刪，工具會沿用同一個
+  identity。或等 Pi 開機用官方 Linux client 配對（已驗證路徑）。
   先確認 log 有 `advertising setup service` 和
   `advertisement status: ...STARTED`。
 - **「不支援 peripheral 角色」**：藍牙介面卡不支援被連線。換一張

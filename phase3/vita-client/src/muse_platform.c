@@ -21,7 +21,17 @@ void muse_rng_set_source(muse_rng_fn fn, void *ctx) {
 
 int muse_rng_bytes(uint8_t *out, size_t len) {
     if (g_rng_fn) return g_rng_fn(g_rng_ctx, out, len);
-    return sceKernelGetRandomNumber(out, len) == 0 ? 0 : -1;
+    /* sceKernelGetRandomNumber: 64 bytes maximum per call
+     * (psp2/kernel/rng.h), 0 on success, <0 on error. Chunk so
+     * callers may request any length. */
+    size_t done = 0;
+    while (done < len) {
+        size_t chunk = len - done;
+        if (chunk > 32) chunk = 32;
+        if (sceKernelGetRandomNumber(out + done, chunk) != 0) return -1;
+        done += chunk;
+    }
+    return 0;
 }
 uint64_t muse_now_ms(void) {
     return (uint64_t)sceKernelGetSystemTimeWide() / 1000;

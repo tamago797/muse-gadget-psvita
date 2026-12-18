@@ -21,9 +21,9 @@ include("${VITASDK}/share/vita.cmake" REQUIRED)
 
 set(VITA_APP_NAME "Muse Gadget")
 set(VITA_TITLEID  "MUSEV0002")
-set(VITA_VERSION  "00.28")
+set(VITA_VERSION  "00.40")
 
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -O2")
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Os")
 include_directories(third_party/jansson/src)
 add_compile_definitions(HAVE_CONFIG_H)
 
@@ -41,6 +41,7 @@ add_executable(${PROJECT_NAME}
   src/muse_api.c
   src/muse_link.c
   src/muse_tls_vita.c
+  src/muse_mp3.c
 )
 
 target_link_libraries(${PROJECT_NAME}
@@ -57,6 +58,11 @@ target_link_libraries(${PROJECT_NAME}
   SceCtrl_stub
   ScePgf_stub
   SceCommonDialog_stub
+  SceIme_stub
+  SceAppUtil_stub
+  SceTouch_stub
+  SceAudioIn_stub
+  SceAudio_stub
   freetype
   png
   jpeg

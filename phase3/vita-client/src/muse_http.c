@@ -155,20 +155,30 @@ static int do_request_once(muse_transport_factory factory, void *fctx,
         int n = snprintf(req, cap,
                          "%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n",
                          method, path, host);
-        for (size_t i = 0; i < nheaders; i++)
-            n += snprintf(req + n, cap - n, "%s: %s\r\n",
-                          headers[i].key, headers[i].value);
-        if (body)
-            n += snprintf(req + n, cap - n, "Content-Length: %zu\r\n",
-                          strlen(body));
-        n += snprintf(req + n, cap - n, "\r\n");
-        if (body) {
+        for (size_t i = 0; i < nheaders && n >= 0 && (size_t)n < cap; i++) {
+            int m = snprintf(req + n, cap - n, "%s: %s\r\n",
+                             headers[i].key, headers[i].value);
+            n = m < 0 ? -1 : n + m;
+        }
+        if (body && n >= 0 && (size_t)n < cap) {
+            int m = snprintf(req + n, cap - n, "Content-Length: %lu\r\n",
+                             (unsigned long)strlen(body));
+            n = m < 0 ? -1 : n + m;
+        }
+        if (n >= 0 && (size_t)n < cap) {
+            int m = snprintf(req + n, cap - n, "\r\n");
+            n = m < 0 ? -1 : n + m;
+        }
+        if (body && n >= 0 && (size_t)n + strlen(body) <= cap) {
             size_t bl = strlen(body);
             memcpy(req + n, body, bl);
             n += (int)bl;
+        } else if (body) {
+            n = -1;
         }
-        int wrc = muse_transport_write_all(t, (uint8_t *)req, (size_t)n,
-                                           timeout_ms);
+        int wrc = (n < 0 || (size_t)n > cap) ? -1
+            : muse_transport_write_all(t, (uint8_t *)req, (size_t)n,
+                                       timeout_ms);
         free(req);
         if (wrc != 0) {
             snprintf(out->error, sizeof(out->error),
@@ -178,7 +188,9 @@ static int do_request_once(muse_transport_factory factory, void *fctx,
     }
 
     {
-        reader r = {t, {0}, 0, 0, 0};
+        static reader r; /* link thread only; keeps 8KB off stack */
+        memset(&r, 0, sizeof(r));
+        r.t = t;
         char line[2048];
         if (reader_line(&r, line, sizeof(line), timeout_ms) < 0) {
             snprintf(out->error, sizeof(out->error),

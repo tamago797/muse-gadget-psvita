@@ -54,6 +54,7 @@ const char *muse_pairing_refresh_token(const muse_pairing *p);
 const char *muse_pairing_node_id(const muse_pairing *p);
 const char *muse_pairing_username(const muse_pairing *p);
 const char *muse_pairing_preferred_vm_id(const muse_pairing *p);
+const char *muse_pairing_sdk_token_hint(const muse_pairing *p);
 int64_t muse_pairing_saved_at(const muse_pairing *p);
 /* Allow-listed values (fall back to defaults when not allowed). */
 void muse_pairing_api_root(const muse_pairing *p, char *out, size_t cap);

@@ -70,6 +70,45 @@ int muse_link_step(muse_link *l);
 muse_link_state muse_link_get_state(const muse_link *l);
 const char *muse_link_detail(const muse_link *l);
 const char *muse_link_node_id(const muse_link *l); /* "" if none */
+/* Thread-safe snapshot for the UI thread. */
+void muse_link_snapshot(muse_link *l, muse_link_state *state,
+                        char *detail, size_t detail_cap,
+                        char *node_id, size_t node_cap);
+
+/* ------------------------------------------------ chat (Phase 4)
+ * send_chat queues one user message (main chat); the worker opens
+ * POST /chat/subscribe (NDJSON) before POST /chat/stream, mirroring
+ * the official send_and_wait. Reply events are queued for the UI:
+ * poll until it returns 0. Event text is malloc'd; caller frees.
+ * Chat content is never written to link.log. */
+typedef enum {
+    MUSE_CHAT_DELTA = 1,  /* streamed reply text fragment */
+    MUSE_CHAT_DONE,       /* turn finished; text = final reply or "" */
+    MUSE_CHAT_ERROR,      /* text = error detail */
+    MUSE_CHAT_STATUS,     /* text = activity text, may be "" */
+    MUSE_CHAT_AUDIO       /* TTS MP3 for a voice turn; data/data_len */
+} muse_chat_event_type;
+
+typedef struct {
+    muse_chat_event_type type;
+    char *text;           /* malloc'd; caller frees */
+    uint8_t *data;        /* AUDIO only; malloc'd; caller frees */
+    size_t data_len;
+} muse_chat_event;
+
+/* Returns 0 queued, -1 busy (a turn is already in flight) or bad arg. */
+int muse_link_send_chat(muse_link *l, const char *text);
+/* Queue a WAV voice note (official send_voice): items=[file
+ * audio/wav base64], output_modality="voice" so the reply can be
+ * spoken; after DONE the worker fetches TTS MP3
+ * (GET /api/voice/tts-stream?message_id=..., legacy
+ * /voice/tts-stream on 404) and queues MUSE_CHAT_AUDIO.
+ * wav is copied. Returns 0 queued, -1 busy/bad arg (>2 MiB). */
+int muse_link_send_voice(muse_link *l, const uint8_t *wav, size_t len);
+/* Returns 1 and fills *out, or 0 when the queue is empty. */
+int muse_link_chat_poll(muse_link *l, muse_chat_event *out);
+/* 1 while a chat turn is queued/in flight. */
+int muse_link_chat_busy(muse_link *l);
 
 #ifdef __cplusplus
 }

@@ -46,6 +46,10 @@ typedef struct fake_conn {
     muse_noise_xx noise;
     muse_cipher_state send_cipher, recv_cipher;
     int64_t control_stream_id;
+    int64_t chat_sub_stream_id;
+    char chat_body[8192];
+    char tts_path[256];
+    int tts_requests;
     char register_json[4096];
     char last_control_json[4096];
     struct fake_server *server;
@@ -57,10 +61,15 @@ typedef struct fake_server {
     int http_count, http_index;
     char http_requests[16][4096];
     int ws_upgrade_status;    /* 101 default */
+    const char *ws_upgrade_response; /* full scripted non-101 response */
     int ws_connections;
     fake_conn *current_ws;
+    int ping_before_msg2;
+    int fragment_msg2;
+    int msg2_payload;
     int send_unpaired_after_register;
     int send_invoke_after_register;
+    const char *connect_error; /* if set, connect() fails with this */
 } fake_server;
 
 static void queue_bytes(fake_conn *c, const uint8_t *data, size_t len) {
@@ -72,11 +81,11 @@ static void queue_str(fake_conn *c, const char *s) {
 }
 
 /* server WS frame (unmasked) */
-static void queue_ws_frame(fake_conn *c, int opcode, const uint8_t *data,
-                           size_t len) {
+static void queue_ws_frame_fin(fake_conn *c, int fin, int opcode,
+                               const uint8_t *data, size_t len) {
     uint8_t head[10];
     size_t hn = 0;
-    head[hn++] = 0x80 | opcode;
+    head[hn++] = (fin ? 0x80 : 0) | opcode;
     if (len < 126) head[hn++] = (uint8_t)len;
     else if (len <= 0xffff) {
         head[hn++] = 126; head[hn++] = len >> 8; head[hn++] = len;
@@ -86,6 +95,10 @@ static void queue_ws_frame(fake_conn *c, int opcode, const uint8_t *data,
     }
     queue_bytes(c, head, hn);
     queue_bytes(c, data, len);
+}
+static void queue_ws_frame(fake_conn *c, int opcode, const uint8_t *data,
+                           size_t len) {
+    queue_ws_frame_fin(c, 1, opcode, data, len);
 }
 
 /* encrypt + frame a service payload to the client */
@@ -116,6 +129,50 @@ static void server_send_control(fake_conn *c, const char *json) {
     server_send_service(c, resp, (size_t)rl);
 }
 
+static void server_send_frame(fake_conn *c, const uint8_t *sframe, int fl) {
+    uint8_t resp[8192];
+    int rl = 0;
+    resp[rl++] = 0x0a;
+    size_t v = (size_t)fl;
+    while (v >= 0x80) { resp[rl++] = (v & 0x7f) | 0x80; v >>= 7; }
+    resp[rl++] = (uint8_t)v;
+    memcpy(resp + rl, sframe, (size_t)fl);
+    rl += fl;
+    server_send_service(c, resp, (size_t)rl);
+}
+static void server_send_response(fake_conn *c, int64_t sid, int status,
+                                 const char *body) {
+    /* ApplicationResponse {1: status varint, 3: body bytes} */
+    uint8_t inner[4096]; int il = 0;
+    inner[il++] = (1 << 3) | 0;
+    inner[il++] = (uint8_t)(status & 0x7f);
+    if (status >= 0x80) inner[il-1] |= 0x80, inner[il++] = status >> 7;
+    size_t bl = body ? strlen(body) : 0;
+    if (bl) {
+        inner[il++] = (3 << 3) | 2;
+        size_t v = bl;
+        while (v >= 0x80) { inner[il++] = (v & 0x7f) | 0x80; v >>= 7; }
+        inner[il++] = (uint8_t)v;
+        memcpy(inner + il, body, bl); il += (int)bl;
+    }
+    /* ServiceFrame {1: stream_id, 3: response} */
+    uint8_t sframe[8192]; int fl = 0;
+    sframe[fl++] = (1 << 3) | 0; sframe[fl++] = (uint8_t)sid;
+    sframe[fl++] = (3 << 3) | 2;
+    size_t v = (size_t)il;
+    while (v >= 0x80) { sframe[fl++] = (v & 0x7f) | 0x80; v >>= 7; }
+    sframe[fl++] = (uint8_t)v;
+    memcpy(sframe + fl, inner, (size_t)il); fl += il;
+    server_send_frame(c, sframe, fl);
+}
+static void server_send_chunk(fake_conn *c, int64_t sid,
+                              const char *data, size_t len) {
+    uint8_t sframe[8192];
+    int fl = muse_encode_service_frame_body_chunk(
+        sid, (const uint8_t *)data, len, 0, sframe, sizeof(sframe));
+    if (fl > 0) server_send_frame(c, sframe, fl);
+}
+
 /* handle one decrypted client service request */
 static void server_handle_service(fake_conn *c, const uint8_t *data,
                                   size_t len) {
@@ -131,6 +188,71 @@ static void server_handle_service(fake_conn *c, const uint8_t *data,
                                   &inner, &inner_len) != 0)
         return;
     if (kind == MUSE_FRAME_REQUEST) {
+        const uint8_t *path; size_t path_len;
+        char pathbuf[128] = "";
+        if (muse_proto_get_bytes(inner, inner_len, 2, &path, &path_len) == 1)
+            snprintf(pathbuf, sizeof(pathbuf), "%.*s", (int)path_len, path);
+        if (strcmp(pathbuf, "/chat/subscribe") == 0) {
+            c->chat_sub_stream_id = stream_id;
+            server_send_response(c, stream_id, 200, "");
+            return;
+        }
+        if (strcmp(pathbuf, "/chat/stream") == 0) {
+            const uint8_t *body; size_t body_len;
+            if (muse_proto_get_bytes(inner, inner_len, 4, &body,
+                                     &body_len) == 1)
+                snprintf(c->chat_body, sizeof(c->chat_body), "%.*s",
+                         (int)body_len, body);
+            /* Realistic shape (official muse_turn): ack carries
+             * BOTH message_id and reply_to_message_id (different),
+             * replies name reply_to_message_id as parent, a
+             * message.user row and a terminal task.status arrive
+             * BEFORE the delta text. Events before ack exercise
+             * pending replay; NDJSON split mid-line. */
+            const char *ev0 =
+                "{\"type\":\"event\",\"event\":\"message.user\","
+                "\"payload\":{\"message_id\":\"u1-reply\","
+                "\"role\":\"user\"}}\n"
+                "{\"type\":\"event\",\"event\":\"task.status\","
+                "\"payload\":{\"status\":\"completed\","
+                "\"reply_to_message_id\":\"u1-reply\"}}\n";
+            const char *ev1 =
+                "{\"type\":\"event\",\"event\":\"delta.text_append\","
+                "\"payload\":{\"message_id\":\"a1\","
+                "\"reply_to_message_id\":\"u1-reply\",\"text\":\"你好\"}}\n";
+            const char *ev2 =
+                "{\"type\":\"event\",\"event\":\"delta.text_append\","
+                "\"payload\":{\"message_id\":\"a1\","
+                "\"reply_to_message_id\":\"u1-reply\",\"text\":\"，世界\"}}\n"
+                "{\"type\":\"event\",\"event\":\"delta.message_done\","
+                "\"payload\":{\"message_id\":\"a1\","
+                "\"reply_to_message_id\":\"u1-reply\","
+                "\"display_text\":\"你好，世界\"}}\n";
+            server_send_chunk(c, c->chat_sub_stream_id, ev0, strlen(ev0));
+            server_send_chunk(c, c->chat_sub_stream_id, ev1, 20);
+            server_send_chunk(c, c->chat_sub_stream_id, ev1 + 20,
+                              strlen(ev1) - 20);
+            server_send_chunk(c, c->chat_sub_stream_id, ev2, strlen(ev2));
+            server_send_response(c, stream_id, 200,
+                "{\"ok\":true,\"result\":{\"message_id\":\"u1-msg\","
+                "\"reply_to_message_id\":\"u1-reply\"}}");
+            return;
+        }
+        if (strstr(pathbuf, "tts-stream")) {
+            snprintf(c->tts_path, sizeof(c->tts_path), "%s", pathbuf);
+            c->tts_requests++;
+            if (strstr(pathbuf, "/api/voice/tts-stream")) {
+                server_send_response(c, stream_id, 404, "");
+                return;
+            }
+            server_send_response(c, stream_id, 200, "ID3fake");
+            uint8_t sframe[256];
+            int fl = muse_encode_service_frame_body_chunk(
+                stream_id, (const uint8_t *)"mp3data", 7, 1,
+                sframe, sizeof(sframe));
+            if (fl > 0) server_send_frame(c, sframe, fl);
+            return;
+        }
         c->control_stream_id = stream_id;
         return;
     }
@@ -203,8 +325,18 @@ static int fake_ws_frame(fake_conn *c, const uint8_t *buf, size_t len) {
             memset(s, 0x51, 32); memset(e, 0x52, 32);
             muse_noise_responder_init(&c->noise, s, e);
             muse_noise_read_msg1(&c->noise, payload, (size_t)plen, NULL);
-            int n = muse_noise_write_msg2(&c->noise, NULL, 0, msg);
-            queue_ws_frame(c, 0x2, msg, (size_t)n);
+            if (c->server->ping_before_msg2)
+                queue_ws_frame(c, 0x9, (const uint8_t *)"hb", 2);
+            int n = c->server->msg2_payload
+                ? muse_noise_write_msg2(&c->noise,
+                                        (const uint8_t *)"hello", 5, msg)
+                : muse_noise_write_msg2(&c->noise, NULL, 0, msg);
+            if (c->server->fragment_msg2 && n > 10) {
+                queue_ws_frame_fin(c, 0, 0x2, msg, 10);
+                queue_ws_frame_fin(c, 1, 0x0, msg + 10, (size_t)n - 10);
+            } else {
+                queue_ws_frame(c, 0x2, msg, (size_t)n);
+            }
             c->ws_stage = 2;
         } else if (c->ws_stage == 2) { /* Noise msg3 */
             muse_noise_read_msg3(&c->noise, payload, (size_t)plen, NULL);
@@ -230,8 +362,11 @@ static int fake_connect(muse_transport *t, const char *host, int port,
                         int use_tls, int timeout_ms, char *err,
                         size_t err_cap) {
     (void)host; (void)port; (void)use_tls; (void)timeout_ms;
-    (void)err; (void)err_cap;
     fake_conn *c = t->ctx;
+    if (c->server->connect_error) {
+        if (err) snprintf(err, err_cap, "%s", c->server->connect_error);
+        return -1;
+    }
     c->read_len = c->read_pos = 0;
     c->request_len = 0;
     c->is_ws = 0;
@@ -265,6 +400,10 @@ static int fake_write(muse_transport *t, const uint8_t *buf, size_t len,
             srv->ws_connections++;
             srv->current_ws = c;
             int status = srv->ws_upgrade_status ? srv->ws_upgrade_status : 101;
+            if (status != 101 && srv->ws_upgrade_response) {
+                queue_str(c, srv->ws_upgrade_response);
+                return (int)len;
+            }
             if (status != 101) {
                 char resp[256];
                 snprintf(resp, sizeof(resp),
@@ -543,6 +682,13 @@ int main(void) {
     CHECK("vm id from url label", strcmp(vid, "vm-abc") == 0);
     muse_api_vm_session_id("", "wss://bad_label.example/", vid, sizeof(vid));
     CHECK("vm id bad label empty", vid[0] == 0);
+    {
+        char long_id[200];
+        memset(long_id, 'a', sizeof(long_id) - 1);
+        long_id[sizeof(long_id) - 1] = 0;
+        muse_api_vm_session_id(long_id, "", vid, sizeof(vid));
+        CHECK("vm id never truncated", vid[0] == 0);
+    }
 
     /* ---------- HTTP redirect rules ---------- */
     {
@@ -601,9 +747,24 @@ int main(void) {
             "\"vm_auth_token\":\"tok-b\"}]}";
         srv.http_count = 2;
         srv.send_invoke_after_register = 1;
+        srv.ping_before_msg2 = 1;
+        srv.fragment_msg2 = 1;
+        srv.msg2_payload = 1;
         muse_link *l = make_link(&srv);
         muse_link_state st = drive(l, MUSE_LINK_IDLE, 30);
-        CHECK("state machine reaches IDLE", st == MUSE_LINK_IDLE);
+        CHECK("state machine reaches IDLE (ping+fragmented msg2+payload)",
+              st == MUSE_LINK_IDLE);
+        {
+            char logpath[512];
+            snprintf(logpath, sizeof(logpath), "%s/link.log", state_dir);
+            char *log = NULL; size_t log_len = 0;
+            int log_ok = muse_file_read(logpath, &log, &log_len) == 0 &&
+                log && strstr(log, "Noise diag recv rn=101") != NULL &&
+                strstr(log, "read_msg2 rc=5") != NULL &&
+                strstr(log, "msg3_len=64 send3_rc=0") != NULL;
+            CHECK("link.log Noise diag steps", log_ok);
+            free(log);
+        }
         CHECK("refresh request shape",
               strstr(srv.http_requests[0],
                      "POST /device_token/refresh") != NULL &&
@@ -632,6 +793,94 @@ int main(void) {
               srv.current_ws &&
               strstr(srv.current_ws->last_control_json, "link.result") &&
               strstr(srv.current_ws->last_control_json, "inv-1"));
+        /* ---- chat turn: subscribe + POST + NDJSON deltas ---- */
+        CHECK("send_chat queued",
+              muse_link_send_chat(l, "今日摘要") == 0 &&
+              muse_link_send_chat(l, "second") == -1);
+        char reply[4096] = "";
+        int got_done = 0, got_error = 0;
+        for (int i = 0; i < 40 && !got_done && !got_error; i++) {
+            muse_link_step(l);
+            muse_chat_event ev;
+            while (muse_link_chat_poll(l, &ev)) {
+                if (ev.type == MUSE_CHAT_DELTA)
+                    strncat(reply, ev.text, sizeof(reply) - strlen(reply) - 1);
+                if (ev.type == MUSE_CHAT_DONE) {
+                    got_done = 1;
+                    if (ev.text[0])
+                        snprintf(reply, sizeof(reply), "%s", ev.text);
+                }
+                if (ev.type == MUSE_CHAT_ERROR) got_error = 1;
+                free(ev.text);
+            }
+        }
+        CHECK("chat reply accumulated", got_done && !got_error &&
+              strcmp(reply, "你好，世界") == 0);
+        CHECK("chat POST body shape",
+              srv.current_ws &&
+              strstr(srv.current_ws->chat_body, "今日摘要") != NULL &&
+              strstr(srv.current_ws->chat_body,
+                     "\"device_id\":\"gadget-1a2b3c\"") != NULL &&
+              strstr(srv.current_ws->chat_body,
+                     "\"output_modality\":\"text\"") != NULL);
+        CHECK("chat not busy after done", !muse_link_chat_busy(l));
+        /* ---- voice turn: WAV note + voice modality + TTS MP3 ---- */
+        {
+            const uint8_t wav[] = "RIFF....WAVEfmt fake-pcm-data";
+            CHECK("send_voice queued",
+                  muse_link_send_voice(l, wav, sizeof(wav) - 1) == 0 &&
+                  muse_link_send_chat(l, "x") == -1);
+            int v_done = 0, v_audio = 0;
+            size_t audio_len = 0;
+            char audio_head[16] = "";
+            for (int i = 0; i < 60 && !v_audio; i++) {
+                muse_link_step(l);
+                muse_chat_event ev;
+                while (muse_link_chat_poll(l, &ev)) {
+                    if (ev.type == MUSE_CHAT_DONE) v_done = 1;
+                    if (ev.type == MUSE_CHAT_AUDIO) {
+                        v_audio = 1;
+                        audio_len = ev.data_len;
+                        snprintf(audio_head, sizeof(audio_head),
+                                 "%.*s", (int)(ev.data_len < 14
+                                                   ? ev.data_len : 14),
+                                 (const char *)ev.data);
+                    }
+                    free(ev.text);
+                    free(ev.data);
+                }
+            }
+            CHECK("voice reply done + TTS audio event",
+                  v_done && v_audio && audio_len == 14 &&
+                  strcmp(audio_head, "ID3fakemp3data") == 0);
+            CHECK("voice POST body shape",
+                  srv.current_ws &&
+                  strstr(srv.current_ws->chat_body,
+                         "\"output_modality\":\"voice\"") != NULL &&
+                  strstr(srv.current_ws->chat_body,
+                         "\"mime_type\":\"audio/wav\"") != NULL &&
+                  strstr(srv.current_ws->chat_body,
+                         "\"data_base64\":\"") != NULL);
+            CHECK("TTS legacy fallback after 404",
+                  srv.current_ws && srv.current_ws->tts_requests == 2 &&
+                  strstr(srv.current_ws->tts_path,
+                         "/voice/tts-stream?message_id=a1") != NULL);
+        }
+        {
+            char logpath[512];
+            snprintf(logpath, sizeof(logpath), "%s/link.log", state_dir);
+            char *log = NULL; size_t log_len = 0;
+            int log_ok = muse_file_read(logpath, &log, &log_len) == 0 &&
+                log && strstr(log, "chat diag subscribe status=200") &&
+                strstr(log, "chat diag sent") &&
+                strstr(log, "chat diag ack seen") &&
+                strstr(log, "event=delta.text_append") &&
+                strstr(log, "match=yes") &&
+                strstr(log, "chat diag done") &&
+                !strstr(log, "你好");
+            CHECK("link.log chat diag (no chat content)", log_ok);
+            free(log);
+        }
         muse_link_destroy(l);
     }
 
@@ -727,6 +976,104 @@ int main(void) {
         CHECK("link.unpaired -> UNPAIRED_REMOTE",
               muse_link_get_state(l) == MUSE_LINK_UNPAIRED_REMOTE);
         muse_link_destroy(l);
+    }
+
+    /* ---------- transport error propagation + link.log ---------- */
+    {
+        fake_server srv;
+        memset(&srv, 0, sizeof(srv));
+        srv.connect_error = "TLS handshake failed (-0x7780 api.muse.ai)";
+        muse_http_response resp;
+        int rc = muse_http_request(fake_factory, &srv, fake_destroy, "GET",
+                                   "https://api.muse.ai/fetch_vms",
+                                   NULL, 0, NULL, 3000, &resp);
+        CHECK("http error propagated",
+              rc != 0 && resp.status == 0 &&
+              strstr(resp.error, "TLS handshake failed (-0x7780") != NULL);
+    }
+    {
+        /* fresh pairing: refresh skipped, fetch_vms hits transport */
+        char fresh[1024];
+        snprintf(fresh, sizeof(fresh),
+                 "{\"access_token\":\"mga_secret_access\","
+                 "\"refresh_token\":\"mgr_secret_refresh\","
+                 "\"node_id\":\"gadget-1a2b3c\","
+                 "\"api_url_v2\":\"https://api.muse.ai\","
+                 "\"noise_host\":\"hatch.metaaivm.com\","
+                 "\"access_token_saved_at\":%lld}",
+                 (long long)fake_now_unix_val);
+        write_state_file("pairing.json", fresh);
+        char logpath[512];
+        snprintf(logpath, sizeof(logpath), "%s/link.log", state_dir);
+        remove(logpath);
+        fake_server srv;
+        memset(&srv, 0, sizeof(srv));
+        srv.connect_error = "DNS failed for api.muse.ai (resolver=0x1 gai=-2)";
+        muse_link *l = make_link(&srv);
+        muse_link_state st = drive(l, MUSE_LINK_BACKOFF, 20);
+        CHECK("fetch_vms detail shows transport error",
+              st == MUSE_LINK_BACKOFF &&
+              strstr(muse_link_detail(l),
+                     "fetch_vms: DNS failed for api.muse.ai") != NULL);
+        muse_link_destroy(l);
+        char *log = NULL;
+        size_t log_len = 0;
+        int log_ok = muse_file_read(logpath, &log, &log_len) == 0 && log &&
+                     strstr(log, "state=backoff") != NULL &&
+                     strstr(log, "DNS failed for api.muse.ai") != NULL &&
+                     strstr(log, "mga_secret_access") == NULL &&
+                     strstr(log, "mgr_secret_refresh") == NULL;
+        CHECK("link.log written without tokens", log_ok);
+        free(log);
+    }
+
+    /* ---------- WSS 403 diagnostics ---------- */
+    {
+        char fresh[1024];
+        snprintf(fresh, sizeof(fresh),
+                 "{\"access_token\":\"mga_a\",\"refresh_token\":\"mgr_r\","
+                 "\"node_id\":\"gadget-1a2b3c\","
+                 "\"noise_host\":\"hatch.metaaivm.com\","
+                 "\"access_token_saved_at\":%lld}",
+                 (long long)fake_now_unix_val);
+        write_state_file("pairing.json", fresh);
+        char logpath[512];
+        snprintf(logpath, sizeof(logpath), "%s/link.log", state_dir);
+        remove(logpath);
+        fake_server srv;
+        memset(&srv, 0, sizeof(srv));
+        srv.http_responses[0] =
+            "HTTP/1.1 200 OK\r\nContent-Length: 107\r\n\r\n"
+            "{\"vm_list\":[{\"vm_id\":\"vm-a\","
+            "\"vm_url\":\"wss://vm-a.example/\","
+            "\"vm_auth_token\":\"tok-secret-a\",\"default\":true}]}";
+        srv.http_count = 1;
+        srv.ws_upgrade_status = 403;
+        srv.ws_upgrade_response =
+            "HTTP/1.1 403 Forbidden\r\n"
+            "WWW-Authenticate: Bearer error=\"insufficient_scope\"\r\n"
+            "X-Backend-Error-Code: vm_not_allowed\r\n"
+            "Content-Length: 27\r\n\r\n"
+            "{\"error\":\"not allowed now\"}";
+        muse_link *l = make_link(&srv);
+        muse_link_state st = drive(l, MUSE_LINK_BACKOFF, 20);
+        CHECK("wss 403 detail has diag",
+              st == MUSE_LINK_BACKOFF &&
+              strstr(muse_link_detail(l), "HTTP 403") != NULL &&
+              strstr(muse_link_detail(l), "vm_not_allowed") != NULL &&
+              strstr(muse_link_detail(l), "not allowed now") != NULL &&
+              strstr(muse_link_detail(l), "tok-secret-a") == NULL);
+        muse_link_destroy(l);
+        char *log = NULL;
+        size_t log_len = 0;
+        int log_ok = muse_file_read(logpath, &log, &log_len) == 0 && log &&
+                     strstr(log, "WSS diag vm_count=1") != NULL &&
+                     strstr(log, "vm_id=vm-a") != NULL &&
+                     strstr(log, "token_len=12") != NULL &&
+                     strstr(log, "noise_host=hatch.metaaivm.com") != NULL &&
+                     strstr(log, "tok-secret-a") == NULL;
+        CHECK("link.log WSS diag without token", log_ok);
+        free(log);
     }
 
     printf("\n%d passed, %d failed\n", passed, failed);

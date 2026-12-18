@@ -1,6 +1,7 @@
 #include "muse_proto.h"
 #include "muse_crypto.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ------------------------------------------------ CipherState */
@@ -60,7 +61,17 @@ static size_t encrypt_and_hash(muse_noise_xx *n, const uint8_t *pt, size_t len,
 }
 static int decrypt_and_hash(muse_noise_xx *n, const uint8_t *ct, size_t len,
                             uint8_t *out) {
+    /* Payload may be discarded (out == NULL, e.g. msg2 payload the
+     * caller does not need); decrypt into scratch so the tag is
+     * still verified instead of writing through NULL. */
+    uint8_t *scratch = NULL;
+    if (!out) {
+        scratch = malloc(len ? len : 1);
+        if (!scratch) return MUSE_ERR;
+        out = scratch;
+    }
     int r = muse_cipher_decrypt(&n->cipher, n->h, 32, ct, len, out);
+    free(scratch);
     if (r < 0) return MUSE_ERR;
     mix_hash(n, ct, len);
     return r;

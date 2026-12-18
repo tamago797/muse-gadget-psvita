@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 
 #define TOKEN_REFRESH_AGE_S (3 * 3600)
 #define TOKEN_RETRY_MS (300 * 1000)
@@ -23,7 +24,7 @@ struct muse_link {
     char display_name[128];
     char version[64];
     muse_link_state state;
-    char detail[256];
+    char detail[512];
 
     muse_pairing *pairing;
     char *sdk_token;
@@ -51,6 +52,43 @@ struct muse_link {
     int token_rejected_once;
     uint64_t last_wake_ms;
     int wake_attempted;
+    int pairing_crumb_logged;
+
+    /* chat (Phase 4) */
+    pthread_mutex_t lock;
+    char *chat_outgoing;       /* queued user text (UI -> worker) */
+    uint8_t *voice_outgoing;   /* queued WAV voice note, or NULL */
+    size_t voice_outgoing_len;
+    int chat_voice_turn;       /* active turn wants TTS playback */
+    int64_t tts_stream_id;
+    int tts_legacy_tried;
+    char tts_message_id[160];
+    uint8_t *tts_buf;
+    size_t tts_len, tts_cap;
+    int chat_turn_active;
+    int64_t chat_sub_stream_id;
+    int chat_sub_open;         /* subscribe response 2xx seen */
+    int chat_sub_pending;      /* subscribe request sent, awaiting status */
+    int64_t chat_post_stream_id;
+    int chat_ack_seen;
+    char chat_ack_user_id[160];
+    char chat_ack_reply_to_id[160];
+    char chat_user_event_id[160];
+    char chat_reply_id[160];
+    char chat_reply_ids[8][160];
+    int chat_reply_id_count;
+    int chat_terminal_seen;
+    int chat_diag_count;
+    int chat_reply_done;
+    char *chat_ndjson;         /* partial NDJSON line buffer */
+    size_t chat_ndjson_len, chat_ndjson_cap;
+    char *chat_ack_buf;        /* POST /chat/stream response body */
+    size_t chat_ack_len, chat_ack_cap;
+    char *chat_pending_events[64]; /* raw NDJSON before ack */
+    int chat_pending_count;
+    muse_chat_event chat_events[64];
+    int chat_ev_head, chat_ev_count;
+    uint64_t chat_last_event_ms;
 };
 
 const char *muse_link_state_name(muse_link_state s) {
@@ -83,20 +121,33 @@ static int64_t now_unix(muse_link *l) {
  * error strings only -- never token/authorization material
  * (detail strings are built without credentials; see muse_link.h). */
 static void link_log(muse_link *l, muse_link_state s, const char *detail) {
-    char path[512], line[512];
+    char path[512], line[1024];
     if (snprintf(path, sizeof(path), "%s/link.log", l->state_dir) >=
         (int)sizeof(path))
         return;
-    int n = snprintf(line, sizeof(line), "[%lld] state=%s %s\n",
-                     (long long)now_unix(l), muse_link_state_name(s),
+    int n = snprintf(line, sizeof(line), "[%lu] state=%s %s\n",
+                     (unsigned long)now_unix(l), muse_link_state_name(s),
                      detail ? detail : "");
-    if (n > 0) muse_file_append(path, line, (size_t)n);
+    if (n > 0) {
+        /* snprintf returns would-be length; clamp to buffer. */
+        size_t len = (size_t)n < sizeof(line) ? (size_t)n
+                                              : sizeof(line) - 1;
+        muse_file_append(path, line, len);
+    }
+}
+
+/* Breadcrumb: flushed to link.log before each risky step so a crash
+ * leaves the last completed step as the final log line. */
+static void link_crumb(muse_link *l, const char *msg) {
+    link_log(l, l->state, msg);
 }
 
 static void set_state(muse_link *l, muse_link_state s, const char *detail) {
+    pthread_mutex_lock(&l->lock);
     l->state = s;
     snprintf(l->detail, sizeof(l->detail), "%s", detail ? detail : "");
-    link_log(l, s, l->detail);
+    pthread_mutex_unlock(&l->lock);
+    link_log(l, s, detail ? detail : "");
     if (l->cfg.on_state)
         l->cfg.on_state(l->cfg.on_state_ctx, s, l->detail);
 }
@@ -115,6 +166,7 @@ muse_link *muse_link_create(const muse_link_config *cfg) {
     l->reasm = malloc(REASM_CAP);
     if (!l->ctrl_buf || !l->reasm) { muse_link_destroy(l); return NULL; }
     l->vm_index = -1;
+    pthread_mutex_init(&l->lock, NULL);
     set_state(l, MUSE_LINK_UNPAIRED, "not paired");
     return l;
 }
@@ -122,6 +174,22 @@ muse_link *muse_link_create(const muse_link_config *cfg) {
 static void close_session(muse_link *l) {
     if (l->ws) { muse_ws_close(l->ws); l->ws = NULL; }
     l->registered = 0;
+    l->chat_sub_open = 0;
+    l->chat_sub_pending = 0;
+    l->chat_sub_stream_id = 0;
+    l->chat_post_stream_id = 0;
+    l->tts_stream_id = 0;
+    l->tts_len = 0;
+    l->chat_ndjson_len = 0;
+    l->chat_ack_len = 0;
+    for (int i = 0; i < l->chat_pending_count; i++)
+        free(l->chat_pending_events[i]);
+    l->chat_pending_count = 0;
+    if (l->chat_turn_active) {
+        l->chat_turn_active = 0;
+        /* error event queued by caller paths that know the reason;
+         * generic close queues one here via chat_queue_error fwd */
+    }
     l->ctrl_len = 0;
     l->reasm_len = 0;
     l->reasm_got = 0;
@@ -130,6 +198,18 @@ static void close_session(muse_link *l) {
 void muse_link_destroy(muse_link *l) {
     if (!l) return;
     close_session(l);
+    free(l->chat_outgoing);
+    free(l->voice_outgoing);
+    free(l->tts_buf);
+    free(l->chat_ndjson);
+    free(l->chat_ack_buf);
+    for (int i = 0; i < l->chat_pending_count; i++)
+        free(l->chat_pending_events[i]);
+    for (int i = 0; i < l->chat_ev_count; i++) {
+        free(l->chat_events[(l->chat_ev_head + i) % 64].text);
+        free(l->chat_events[(l->chat_ev_head + i) % 64].data);
+    }
+    pthread_mutex_destroy(&l->lock);
     muse_pairing_free(l->pairing);
     free(l->sdk_token);
     free(l->ctrl_buf);
@@ -141,6 +221,23 @@ muse_link_state muse_link_get_state(const muse_link *l) { return l->state; }
 const char *muse_link_detail(const muse_link *l) { return l->detail; }
 const char *muse_link_node_id(const muse_link *l) {
     return l->pairing ? muse_pairing_node_id(l->pairing) : "";
+}
+
+
+/* encodeURIComponent-equivalent quoting (official noise_url). */
+static void quote_component(const char *in, char *out, size_t cap) {
+    static const char hex[] = "0123456789ABCDEF";
+    size_t o = 0;
+    for (size_t i = 0; in[i] && o + 4 < cap; i++) {
+        unsigned char c = (unsigned char)in[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || strchr("-_.!~*'()", c)) {
+            out[o++] = (char)c;
+        } else {
+            out[o++] = '%'; out[o++] = hex[c >> 4]; out[o++] = hex[c & 15];
+        }
+    }
+    out[o] = 0;
 }
 
 static int enter_backoff(muse_link *l, const char *why, int auth) {
@@ -179,19 +276,48 @@ static void api_host(muse_link *l, char *out, size_t cap) {
 /* Load pairing once. Returns 1 when usable pairing is loaded. */
 static int ensure_pairing(muse_link *l) {
     if (l->pairing) return 1;
+    if (!l->pairing_crumb_logged) {
+        l->pairing_crumb_logged = 1;
+        link_crumb(l, "crumb: pairing load start");
+    }
     muse_store_status st =
         muse_store_load_pairing(l->state_dir, &l->pairing);
+    link_crumb(l, "crumb: pairing load done");
     if (st == MUSE_STORE_MISSING) {
         set_state(l, MUSE_LINK_UNPAIRED, "pairing.json not found");
         return 0;
     }
-    if (st != MUSE_STORE_OK) {
+    if (st != MUSE_STORE_OK || !l->pairing) {
         set_state(l, MUSE_LINK_INVALID_PAIRING,
                   "pairing.json invalid; re-pair required");
         return 0;
     }
     free(l->sdk_token);
     l->sdk_token = muse_store_load_sdk_token(l->state_dir);
+    link_crumb(l, "crumb: sdk_token loaded");
+    {
+        const char *hint = muse_pairing_sdk_token_hint(l->pairing);
+        const char *refresh = muse_pairing_refresh_token(l->pairing);
+        const char *node = muse_pairing_node_id(l->pairing);
+        unsigned long sdk_len = l->sdk_token
+            ? (unsigned long)strlen(l->sdk_token) : 0UL;
+        unsigned long refresh_len = refresh
+            ? (unsigned long)strlen(refresh) : 0UL;
+        int hint_match = l->sdk_token && hint && *hint &&
+            strncmp(l->sdk_token, hint, strlen(hint)) == 0;
+        char diag[512];
+        snprintf(diag, sizeof(diag),
+                 "diag sdk_token=%s len=%lu hint=%s device_id=%s "
+                 "refresh_len=%lu refresh_prefix=%s",
+                 l->sdk_token ? "loaded" : "missing", sdk_len,
+                 !hint || !*hint ? "none"
+                                 : hint_match ? "match" : "mismatch",
+                 node ? node : "(null)", refresh_len,
+                 refresh && strncmp(refresh, "hatch_refresh:", 14) == 0
+                     ? "yes" : "no");
+        link_log(l, MUSE_LINK_REFRESH, diag);
+    }
+    link_crumb(l, "crumb: pairing diag done");
     return 1;
 }
 
@@ -302,6 +428,7 @@ static int handle_control(muse_link *l, const uint8_t *json, size_t len) {
         l->registered = 1;
         l->failures = 0;
         l->backoff_floor_ms = 0;
+        link_crumb(l, "crumb: idle");
         set_state(l, MUSE_LINK_IDLE, "registered with Muse");
         return 0;
     }
@@ -334,6 +461,547 @@ static int handle_control(muse_link *l, const uint8_t *json, size_t len) {
     return 0;
 }
 
+static int pump_once(muse_link *l, int timeout_ms);
+
+/* ------------------------------------------------ chat (Phase 4) */
+static void chat_queue_event(muse_link *l, muse_chat_event_type type,
+                             const char *text) {
+    pthread_mutex_lock(&l->lock);
+    if (l->chat_ev_count < 64) {
+        int idx = (l->chat_ev_head + l->chat_ev_count) % 64;
+        l->chat_events[idx].type = type;
+        l->chat_events[idx].data = NULL;
+        l->chat_events[idx].data_len = 0;
+        l->chat_events[idx].text = strdup(text ? text : "");
+        if (l->chat_events[idx].text) l->chat_ev_count++;
+    }
+    pthread_mutex_unlock(&l->lock);
+}
+
+static void chat_queue_audio(muse_link *l, uint8_t *data, size_t len) {
+    pthread_mutex_lock(&l->lock);
+    if (l->chat_ev_count < 64) {
+        int idx = (l->chat_ev_head + l->chat_ev_count) % 64;
+        l->chat_events[idx].type = MUSE_CHAT_AUDIO;
+        l->chat_events[idx].text = strdup("");
+        l->chat_events[idx].data = data;
+        l->chat_events[idx].data_len = len;
+        if (l->chat_events[idx].text) { l->chat_ev_count++; data = NULL; }
+    }
+    pthread_mutex_unlock(&l->lock);
+    free(data);
+}
+
+int muse_link_send_chat(muse_link *l, const char *text) {
+    if (!l || !text || !*text || strlen(text) > 8000) return -1;
+    pthread_mutex_lock(&l->lock);
+    if (l->chat_outgoing || l->voice_outgoing || l->chat_turn_active) {
+        pthread_mutex_unlock(&l->lock);
+        return -1;
+    }
+    l->chat_outgoing = strdup(text);
+    int ok = l->chat_outgoing != NULL;
+    pthread_mutex_unlock(&l->lock);
+    return ok ? 0 : -1;
+}
+
+int muse_link_send_voice(muse_link *l, const uint8_t *wav, size_t len) {
+    if (!l || !wav || len == 0 || len > 2 * 1024 * 1024) return -1;
+    pthread_mutex_lock(&l->lock);
+    if (l->chat_outgoing || l->voice_outgoing || l->chat_turn_active) {
+        pthread_mutex_unlock(&l->lock);
+        return -1;
+    }
+    l->voice_outgoing = malloc(len);
+    if (l->voice_outgoing) {
+        memcpy(l->voice_outgoing, wav, len);
+        l->voice_outgoing_len = len;
+    }
+    int ok = l->voice_outgoing != NULL;
+    pthread_mutex_unlock(&l->lock);
+    return ok ? 0 : -1;
+}
+
+int muse_link_chat_poll(muse_link *l, muse_chat_event *out) {
+    if (!l || !out) return 0;
+    pthread_mutex_lock(&l->lock);
+    if (l->chat_ev_count == 0) {
+        pthread_mutex_unlock(&l->lock);
+        return 0;
+    }
+    *out = l->chat_events[l->chat_ev_head];
+    l->chat_ev_head = (l->chat_ev_head + 1) % 64;
+    l->chat_ev_count--;
+    pthread_mutex_unlock(&l->lock);
+    return 1;
+}
+
+int muse_link_chat_busy(muse_link *l) {
+    if (!l) return 0;
+    pthread_mutex_lock(&l->lock);
+    int busy = l->chat_outgoing != NULL || l->voice_outgoing != NULL ||
+               l->chat_turn_active;
+    pthread_mutex_unlock(&l->lock);
+    return busy;
+}
+
+void muse_link_snapshot(muse_link *l, muse_link_state *state,
+                        char *detail, size_t detail_cap,
+                        char *node_id, size_t node_cap) {
+    if (!l) return;
+    pthread_mutex_lock(&l->lock);
+    if (state) *state = l->state;
+    if (detail && detail_cap)
+        snprintf(detail, detail_cap, "%s", l->detail);
+    if (node_id && node_cap)
+        snprintf(node_id, node_cap, "%s",
+                 l->pairing ? muse_pairing_node_id(l->pairing) : "");
+    pthread_mutex_unlock(&l->lock);
+}
+
+static void tts_start(muse_link *l);
+static void chat_finish_turn(muse_link *l, const char *final_text) {
+    if (!l->chat_turn_active) return;
+    l->chat_turn_active = 0;
+    chat_queue_event(l, MUSE_CHAT_DONE, final_text ? final_text : "");
+    /* Voice turn: fetch spoken reply (official stream_tts). The
+     * reply message_id was learned from delta/message events. */
+    if (l->chat_voice_turn) {
+        l->chat_voice_turn = 0;
+        if (l->chat_reply_id[0]) {
+            snprintf(l->tts_message_id, sizeof(l->tts_message_id),
+                     "%s", l->chat_reply_id);
+            l->tts_legacy_tried = 0;
+            tts_start(l);
+        } else {
+            chat_queue_event(l, MUSE_CHAT_STATUS,
+                             "voice reply has no message id for TTS");
+        }
+    }
+}
+
+static void chat_fail_turn(muse_link *l, const char *why) {
+    if (!l->chat_turn_active) return;
+    l->chat_turn_active = 0;
+    l->chat_voice_turn = 0;
+    chat_queue_event(l, MUSE_CHAT_ERROR, why ? why : "chat failed");
+}
+
+static const char *json_str(json_t *obj, const char *key) {
+    json_t *v = obj ? json_object_get(obj, key) : NULL;
+    return json_is_string(v) ? json_string_value(v) : NULL;
+}
+
+static void chat_diag(muse_link *l, const char *msg) {
+    if (l->chat_diag_count >= 300) return;
+    l->chat_diag_count++;
+    link_log(l, l->state, msg);
+}
+static void id_prefix(const char *id, char out[16]) {
+    if (!id || !*id) { snprintf(out, 16, "(none)"); return; }
+    snprintf(out, 16, "%.8s", id);
+}
+static int chat_parent_accepted(muse_link *l, const char *parent,
+                                const char *mid) {
+    if (!parent || !*parent) return 1;
+    if (l->chat_ack_user_id[0] &&
+        strcmp(parent, l->chat_ack_user_id) == 0) return 1;
+    if (l->chat_ack_reply_to_id[0] &&
+        strcmp(parent, l->chat_ack_reply_to_id) == 0) return 1;
+    if (l->chat_user_event_id[0] &&
+        strcmp(parent, l->chat_user_event_id) == 0) return 1;
+    if (mid && strcmp(parent, mid) == 0) return 1;
+    for (int i = 0; i < l->chat_reply_id_count; i++)
+        if (strcmp(parent, l->chat_reply_ids[i]) == 0) return 1;
+    /* No ack id known yet (ack body had none): do not filter. */
+    if (!l->chat_ack_user_id[0] && !l->chat_ack_reply_to_id[0] &&
+        !l->chat_user_event_id[0])
+        return 1;
+    return 0;
+}
+static void chat_remember_reply_id(muse_link *l, const char *mid) {
+    if (!mid || !*mid) return;
+    if (!l->chat_reply_id[0])
+        snprintf(l->chat_reply_id, sizeof(l->chat_reply_id), "%s", mid);
+    for (int i = 0; i < l->chat_reply_id_count; i++)
+        if (strcmp(l->chat_reply_ids[i], mid) == 0) return;
+    if (l->chat_reply_id_count < 8)
+        snprintf(l->chat_reply_ids[l->chat_reply_id_count++],
+                 sizeof(l->chat_reply_ids[0]), "%s", mid);
+}
+
+/* One NDJSON chat event ({"type":"event","event":...,"payload":{...}}).
+ * Simplified MuseTurn: accept reply events for the active turn,
+ * filtering explicit foreign parents once the ack is known. */
+static void chat_handle_event(muse_link *l, const char *line) {
+    json_error_t err;
+    json_t *ev = json_loads(line, 0, &err);
+    if (!ev || !json_is_object(ev)) { json_decref(ev); return; }
+    const char *type = json_str(ev, "type");
+    const char *name = json_str(ev, "event");
+    json_t *payload = json_object_get(ev, "payload");
+    if (!type || strcmp(type, "event") != 0 || !name ||
+        !json_is_object(payload)) {
+        json_decref(ev);
+        return;
+    }
+    l->chat_last_event_ms = now_ms(l);
+    {
+        char diag[320];
+        const char *pmid = json_str(payload, "message_id");
+        if (!pmid) pmid = json_str(ev, "message_id");
+        if (!pmid) pmid = json_str(payload, "id");
+        const char *pparent = json_str(payload, "reply_to_message_id");
+        if (!pparent) pparent = json_str(payload, "parent_message_id");
+        char mp[16], pp[16];
+        id_prefix(pmid, mp); id_prefix(pparent, pp);
+        const char *ptext = json_str(payload, "text");
+        snprintf(diag, sizeof(diag),
+                 "chat diag event=%s ack=%d mid=%s parent=%s match=%s "
+                 "delta_len=%lu",
+                 name, l->chat_ack_seen, mp, pp,
+                 !pparent ? "none"
+                          : chat_parent_accepted(l, pparent, pmid)
+                                ? "yes" : "no",
+                 ptext ? (unsigned long)strlen(ptext) : 0UL);
+        chat_diag(l, diag);
+    }
+    if (!l->chat_ack_seen) {
+        if (l->chat_pending_count < 64) {
+            char *copy = strdup(line);
+            if (copy)
+                l->chat_pending_events[l->chat_pending_count++] = copy;
+        }
+        json_decref(ev);
+        return;
+    }
+    if (strcmp(name, "message.user") == 0) {
+        const char *uid = json_str(payload, "message_id");
+        if (!uid) uid = json_str(ev, "message_id");
+        if (!uid) uid = json_str(payload, "id");
+        if (uid && *uid && l->chat_turn_active)
+            snprintf(l->chat_user_event_id,
+                     sizeof(l->chat_user_event_id), "%s", uid);
+        json_decref(ev);
+        return;
+    }
+    if (strcmp(name, "agent.status") == 0 ||
+        strcmp(name, "task.status") == 0) {
+        const char *activity = json_str(payload, "activity_text");
+        const char *status = json_str(payload, "status");
+        if (activity && *activity)
+            chat_queue_event(l, MUSE_CHAT_STATUS, activity);
+        if (status && (strcmp(status, "completed") == 0 ||
+                       strcmp(status, "failed") == 0 ||
+                       strcmp(status, "errored") == 0 ||
+                       strcmp(status, "cancelled") == 0 ||
+                       strcmp(status, "canceled") == 0)) {
+            /* Terminal task status can precede the reply text;
+             * official MuseTurn only completes once replies are
+             * done (or quiet). Flag it; IDLE finishes after a
+             * quiet grace period instead of ending empty here. */
+            if (l->chat_turn_active) l->chat_terminal_seen = 1;
+        }
+        json_decref(ev);
+        return;
+    }
+    if (strcmp(name, "delta.message_start") != 0 &&
+        strcmp(name, "delta.text_append") != 0 &&
+        strcmp(name, "delta.message_done") != 0 &&
+        strcmp(name, "message.assistant") != 0) {
+        json_decref(ev);
+        return;
+    }
+    const char *role = json_str(payload, "role");
+    if (role && strcmp(role, "user") == 0) { json_decref(ev); return; }
+    const char *mid = json_str(payload, "message_id");
+    if (!mid) mid = json_str(ev, "message_id");
+    if (!mid) mid = json_str(payload, "id");
+    const char *parent = json_str(payload, "reply_to_message_id");
+    if (!parent) parent = json_str(payload, "parent_message_id");
+    if (!chat_parent_accepted(l, parent, mid)) {
+        chat_diag(l, "chat diag dropped foreign-parent event");
+        json_decref(ev);
+        return; /* another request's reply */
+    }
+    chat_remember_reply_id(l, mid);
+    if (strcmp(name, "delta.text_append") == 0) {
+        const char *text = json_str(payload, "text");
+        if (text && *text && !l->chat_reply_done)
+            chat_queue_event(l, MUSE_CHAT_DELTA, text);
+    } else if (strcmp(name, "delta.message_done") == 0 ||
+               strcmp(name, "message.assistant") == 0) {
+        const char *final = json_str(payload, "display_text");
+        if (!final) final = json_str(payload, "content");
+        if (!final) {
+            const char *tr = json_str(payload, "transcript");
+            if (tr) final = tr;
+        }
+        json_t *ready = json_object_get(payload, "display_text_ready");
+        if (strcmp(name, "delta.message_done") == 0 ||
+            !json_is_false(ready)) {
+            l->chat_reply_done = 1;
+            chat_diag(l, "chat diag done");
+            chat_finish_turn(l, final ? final : "");
+        }
+    }
+    json_decref(ev);
+}
+
+static void chat_feed_ndjson(muse_link *l, const uint8_t *data, size_t len) {
+    if (l->chat_ndjson_len + len + 1 > l->chat_ndjson_cap) {
+        size_t cap = (l->chat_ndjson_len + len + 1) * 2;
+        if (cap > 512 * 1024) { l->chat_ndjson_len = 0; return; }
+        char *nb = realloc(l->chat_ndjson, cap);
+        if (!nb) return;
+        l->chat_ndjson = nb;
+        l->chat_ndjson_cap = cap;
+    }
+    memcpy(l->chat_ndjson + l->chat_ndjson_len, data, len);
+    l->chat_ndjson_len += len;
+    l->chat_ndjson[l->chat_ndjson_len] = 0;
+    size_t start = 0;
+    for (size_t i = 0; i < l->chat_ndjson_len; i++) {
+        if (l->chat_ndjson[i] == '\n') {
+            l->chat_ndjson[i] = 0;
+            if (i > start) chat_handle_event(l, l->chat_ndjson + start);
+            start = i + 1;
+        }
+    }
+    if (start > 0) {
+        memmove(l->chat_ndjson, l->chat_ndjson + start,
+                l->chat_ndjson_len - start);
+        l->chat_ndjson_len -= start;
+        if (l->chat_ndjson) l->chat_ndjson[l->chat_ndjson_len] = 0;
+    }
+}
+
+static void chat_replay_pending(muse_link *l) {
+    char *pending[64];
+    int n = l->chat_pending_count;
+    memcpy(pending, l->chat_pending_events, sizeof(char *) * (size_t)n);
+    l->chat_pending_count = 0;
+    for (int i = 0; i < n; i++) {
+        chat_handle_event(l, pending[i]);
+        free(pending[i]);
+    }
+}
+
+/* Parse the POST /chat/stream ack body accumulated so far.
+ * end_of_body: the response stream ended, so even an empty/odd
+ * body acknowledges the turn. A partial JSON body must NOT mark
+ * the ack seen (that lost the ack ids and mis-filtered replies).
+ * Official _acknowledged_message_ids: BOTH result.message_id and
+ * result.reply_to_message_id are user ids a reply may name as
+ * its parent; keep both. */
+static void chat_parse_ack(muse_link *l, int end_of_body) {
+    json_error_t err;
+    json_t *root = (l->chat_ack_buf && l->chat_ack_len)
+        ? json_loadb(l->chat_ack_buf, l->chat_ack_len, 0, &err) : NULL;
+    if (!root || !json_is_object(root)) {
+        json_decref(root);
+        if (end_of_body && !l->chat_ack_seen) {
+            l->chat_ack_seen = 1;
+            chat_diag(l, "chat diag ack seen (no ids in body)");
+            chat_replay_pending(l);
+        }
+        return;
+    }
+    json_t *result = json_object_get(root, "result");
+    json_t *obj = json_is_object(result) ? result : root;
+    const char *mid = json_str(obj, "message_id");
+    const char *reply_to = json_str(obj, "reply_to_message_id");
+    if (mid)
+        snprintf(l->chat_ack_user_id, sizeof(l->chat_ack_user_id),
+                 "%s", mid);
+    if (reply_to)
+        snprintf(l->chat_ack_reply_to_id,
+                 sizeof(l->chat_ack_reply_to_id), "%s", reply_to);
+    json_decref(root);
+    if (!l->chat_ack_seen) {
+        l->chat_ack_seen = 1;
+        char diag[192], mp[16], rp[16];
+        id_prefix(l->chat_ack_user_id, mp);
+        id_prefix(l->chat_ack_reply_to_id, rp);
+        snprintf(diag, sizeof(diag),
+                 "chat diag ack seen message_id=%s reply_to=%s", mp, rp);
+        chat_diag(l, diag);
+        chat_replay_pending(l);
+    }
+}
+
+/* Send one daemon HTTP request on the Noise session. */
+static int daemon_send_request(muse_link *l, const char *method,
+                               const char *path, const char *accept,
+                               const char *body, int64_t *stream_id_out) {
+    char req_id[64];
+    make_uuid(req_id);
+    muse_header hdrs[4] = {
+        {"Content-Type", "application/json"},
+        {"Accept", accept},
+        {"x-request-id", req_id},
+        {"x-app-id", "musegadget"},
+    };
+    size_t body_len = body ? strlen(body) : 0;
+    size_t app_cap = body_len + 1024;
+    uint8_t *app = malloc(app_cap);
+    uint8_t *frame = malloc(app_cap + 64);
+    if (!app || !frame) { free(app); free(frame); return -1; }
+    int al = muse_encode_app_request(method, path, hdrs, 4,
+                                     (const uint8_t *)body, body_len, 1,
+                                     app, app_cap);
+    int64_t sid = l->next_stream_id++;
+    int fl = al > 0 ? muse_encode_service_frame_request(
+                          sid, app, (size_t)al, frame, app_cap + 64)
+                    : -1;
+    int rc = fl > 0 ? session_send(l, MUSE_SERVICE_DAEMON, frame,
+                                   (size_t)fl)
+                    : -1;
+    free(app);
+    free(frame);
+    if (rc == 0 && stream_id_out) *stream_id_out = sid;
+    return rc;
+}
+
+static int chat_send_request(muse_link *l, const char *path,
+                             const char *body, int64_t *stream_id_out) {
+    return daemon_send_request(l, "POST", path,
+                               "application/x-ndjson", body,
+                               stream_id_out);
+}
+
+/* GET TTS MP3 for the voice reply (official stream_tts, with the
+ * legacy prefix fallback on 404 handled in the stream handler). */
+static void tts_start(muse_link *l) {
+    char quoted[512], path[640];
+    quote_component(l->tts_message_id, quoted, sizeof(quoted));
+    snprintf(path, sizeof(path), "%s?message_id=%s",
+             l->tts_legacy_tried ? "/voice/tts-stream"
+                                 : "/api/voice/tts-stream",
+             quoted);
+    l->tts_len = 0;
+    if (daemon_send_request(l, "GET", path, "audio/mpeg", NULL,
+                            &l->tts_stream_id) != 0) {
+        l->tts_stream_id = 0;
+        chat_queue_event(l, MUSE_CHAT_STATUS, "TTS request failed");
+        return;
+    }
+    chat_diag(l, l->tts_legacy_tried ? "chat diag tts legacy start"
+                                     : "chat diag tts start");
+}
+
+static char *base64_encode(const uint8_t *in, size_t len) {
+    static const char tbl[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t out_len = ((len + 2) / 3) * 4;
+    char *out = malloc(out_len + 1);
+    if (!out) return NULL;
+    size_t o = 0;
+    for (size_t i = 0; i < len; i += 3) {
+        size_t rem = len - i;
+        uint32_t v = (uint32_t)in[i] << 16;
+        if (rem > 1) v |= (uint32_t)in[i + 1] << 8;
+        if (rem > 2) v |= in[i + 2];
+        out[o++] = tbl[(v >> 18) & 63];
+        out[o++] = tbl[(v >> 12) & 63];
+        out[o++] = rem > 1 ? tbl[(v >> 6) & 63] : '=';
+        out[o++] = rem > 2 ? tbl[v & 63] : '=';
+    }
+    out[o] = 0;
+    return out;
+}
+
+/* Worker-side: start a queued turn. Subscribe first, then POST. */
+static int chat_start_turn(muse_link *l, char *text,
+                           uint8_t *wav, size_t wav_len) {
+    l->chat_turn_active = 1;
+    l->chat_ack_seen = 0;
+    l->chat_ack_user_id[0] = 0;
+    l->chat_ack_reply_to_id[0] = 0;
+    l->chat_user_event_id[0] = 0;
+    l->chat_reply_id[0] = 0;
+    l->chat_reply_id_count = 0;
+    l->chat_terminal_seen = 0;
+    l->chat_diag_count = 0;
+    l->chat_reply_done = 0;
+    l->chat_ack_len = 0;
+    l->chat_last_event_ms = now_ms(l);
+    if (!l->chat_sub_open && !l->chat_sub_pending) {
+        if (chat_send_request(l, "/chat/subscribe", "{}",
+                              &l->chat_sub_stream_id) != 0) {
+            chat_fail_turn(l, "chat subscribe send failed");
+            free(text); free(wav);
+            return -1;
+        }
+        l->chat_sub_pending = 1;
+        /* wait briefly for subscribe status, pumping other streams */
+        uint64_t deadline = now_ms(l) + (uint64_t)l->cfg.timeout_ms;
+        while (l->chat_sub_pending && now_ms(l) < deadline) {
+            int rc = pump_once(l, 1000);
+            if (rc != 0) {
+                chat_fail_turn(l, "connection lost during subscribe");
+                free(text); free(wav);
+                return rc;
+            }
+        }
+        if (!l->chat_sub_open) {
+            chat_fail_turn(l, "chat subscribe not accepted");
+            free(text); free(wav);
+            return -1;
+        }
+    }
+    /* Text body: {"message":...,"output_modality":"text",...}.
+     * Voice body mirrors official send_voice: message "", items
+     * with the WAV as a base64 file item, output_modality
+     * "voice" so stream_tts can speak the reply. */
+    json_t *obj = json_object();
+    if (wav) {
+        char *b64 = base64_encode(wav, wav_len);
+        free(wav);
+        if (!b64) {
+            json_decref(obj);
+            chat_fail_turn(l, "voice encode failed");
+            return -1;
+        }
+        json_t *item = json_object();
+        json_object_set_new(item, "type", json_string("file"));
+        json_object_set_new(item, "mime_type",
+                            json_string("audio/wav"));
+        json_object_set_new(item, "filename",
+                            json_string("voice_note.wav"));
+        json_object_set_new(item, "data_base64", json_string(b64));
+        free(b64);
+        json_t *items = json_array();
+        json_array_append_new(items, item);
+        json_object_set_new(obj, "message", json_string(""));
+        json_object_set_new(obj, "items", items);
+        json_object_set_new(obj, "output_modality",
+                            json_string("voice"));
+        l->chat_voice_turn = 1;
+    } else {
+        json_object_set_new(obj, "message", json_string(text));
+        json_object_set_new(obj, "output_modality",
+                            json_string("text"));
+        l->chat_voice_turn = 0;
+    }
+    json_object_set_new(obj, "device_id",
+                        json_string(muse_pairing_node_id(l->pairing)));
+    char *body = json_dumps(obj, JSON_COMPACT);
+    json_decref(obj);
+    free(text);
+    if (!body) { chat_fail_turn(l, "chat encode failed"); return -1; }
+    int rc = chat_send_request(l, "/chat/stream", body,
+                               &l->chat_post_stream_id);
+    free(body);
+    if (rc != 0) {
+        chat_fail_turn(l, "chat send failed");
+        return -1;
+    }
+    chat_diag(l, "chat diag sent");
+    link_crumb(l, "crumb: chat sent");
+    return 0;
+}
+
 /* Feed decrypted service-response bytes; returns handle_control code
  * or 0. Reassembly of chunked messages happens before this. */
 static int handle_service_payload(muse_link *l, const uint8_t *data,
@@ -349,7 +1017,170 @@ static int handle_service_payload(muse_link *l, const uint8_t *data,
     if (muse_decode_service_frame(frame, frame_len, &stream_id, &kind,
                                   &inner, &inner_len) != 0)
         return 0;
-    if (stream_id != l->control_stream_id) return 0; /* chat etc: later */
+    if (stream_id == l->chat_sub_stream_id && l->chat_sub_stream_id) {
+        if (kind == MUSE_FRAME_RESPONSE) {
+            uint64_t status = 0;
+            muse_proto_get_varint(inner, inner_len, 1, &status);
+            l->chat_sub_pending = 0;
+            l->chat_sub_open = status >= 200 && status < 300;
+            {
+                char diag[160];
+                uint64_t end_body = 0;
+                muse_proto_get_varint(inner, inner_len, 4, &end_body);
+                snprintf(diag, sizeof(diag),
+                         "chat diag subscribe status=%lu end_body=%lu",
+                         (unsigned long)status,
+                         (unsigned long)end_body);
+                chat_diag(l, diag);
+            }
+            const uint8_t *b = NULL; size_t bl = 0;
+            if (l->chat_sub_open &&
+                muse_proto_get_bytes(inner, inner_len, 3, &b, &bl) == 1 &&
+                b && bl)
+                chat_feed_ndjson(l, b, bl);
+            return 0;
+        }
+        if (kind == MUSE_FRAME_BODY_CHUNK) {
+            const uint8_t *b = NULL; size_t bl = 0;
+            if (muse_proto_get_bytes(inner, inner_len, 1, &b, &bl) == 1 &&
+                b && bl)
+                chat_feed_ndjson(l, b, bl);
+            return 0;
+        }
+        if (kind == MUSE_FRAME_RESET) {
+            l->chat_sub_open = 0;
+            l->chat_sub_pending = 0;
+            l->chat_sub_stream_id = 0;
+            return 0;
+        }
+        return 0;
+    }
+    if (stream_id == l->chat_post_stream_id && l->chat_post_stream_id) {
+        if (kind == MUSE_FRAME_RESPONSE) {
+            uint64_t status = 0;
+            muse_proto_get_varint(inner, inner_len, 1, &status);
+            const uint8_t *b = NULL; size_t bl = 0;
+            muse_proto_get_bytes(inner, inner_len, 3, &b, &bl);
+            if (status < 200 || status >= 300) {
+                char why[128];
+                snprintf(why, sizeof(why),
+                         "chat request failed (HTTP %lu)",
+                         (unsigned long)status);
+                chat_fail_turn(l, why);
+                return 0;
+            }
+            if (b && bl) {
+                if (l->chat_ack_len + bl + 1 > l->chat_ack_cap) {
+                    size_t cap = (l->chat_ack_len + bl + 1) * 2;
+                    char *nb = realloc(l->chat_ack_buf, cap);
+                    if (nb) { l->chat_ack_buf = nb; l->chat_ack_cap = cap; }
+                }
+                if (l->chat_ack_buf) {
+                    memcpy(l->chat_ack_buf + l->chat_ack_len, b, bl);
+                    l->chat_ack_len += bl;
+                    l->chat_ack_buf[l->chat_ack_len] = 0;
+                }
+            }
+            {
+                uint64_t end_body = 0;
+                muse_proto_get_varint(inner, inner_len, 4, &end_body);
+                chat_parse_ack(l, end_body != 0);
+            }
+            return 0;
+        }
+        if (kind == MUSE_FRAME_BODY_CHUNK) {
+            const uint8_t *b = NULL; size_t bl = 0;
+            uint64_t end_body = 0;
+            muse_proto_get_varint(inner, inner_len, 2, &end_body);
+            if (muse_proto_get_bytes(inner, inner_len, 1, &b, &bl) == 1 &&
+                b && bl) {
+                if (l->chat_ack_len + bl + 1 > l->chat_ack_cap) {
+                    size_t cap = (l->chat_ack_len + bl + 1) * 2;
+                    char *nb = realloc(l->chat_ack_buf, cap);
+                    if (nb) { l->chat_ack_buf = nb; l->chat_ack_cap = cap; }
+                }
+                if (l->chat_ack_buf) {
+                    memcpy(l->chat_ack_buf + l->chat_ack_len, b, bl);
+                    l->chat_ack_len += bl;
+                    l->chat_ack_buf[l->chat_ack_len] = 0;
+                    chat_parse_ack(l, end_body != 0);
+                }
+            } else if (end_body) {
+                chat_parse_ack(l, 1);
+            }
+            return 0;
+        }
+        return 0;
+    }
+    if (stream_id == l->tts_stream_id && l->tts_stream_id) {
+        const uint8_t *b = NULL;
+        size_t bl = 0;
+        uint64_t end_body = 0;
+        if (kind == MUSE_FRAME_RESPONSE) {
+            uint64_t status = 0;
+            muse_proto_get_varint(inner, inner_len, 1, &status);
+            muse_proto_get_bytes(inner, inner_len, 3, &b, &bl);
+            muse_proto_get_varint(inner, inner_len, 4, &end_body);
+            if (status == 404 && !l->tts_legacy_tried) {
+                l->tts_stream_id = 0;
+                l->tts_legacy_tried = 1;
+                tts_start(l);
+                return 0;
+            }
+            if (status < 200 || status >= 300) {
+                char why[96];
+                snprintf(why, sizeof(why), "TTS failed (HTTP %lu)",
+                         (unsigned long)status);
+                l->tts_stream_id = 0;
+                l->tts_len = 0;
+                chat_queue_event(l, MUSE_CHAT_STATUS, why);
+                return 0;
+            }
+        } else if (kind == MUSE_FRAME_BODY_CHUNK) {
+            muse_proto_get_bytes(inner, inner_len, 1, &b, &bl);
+            muse_proto_get_varint(inner, inner_len, 2, &end_body);
+        } else if (kind == MUSE_FRAME_RESET) {
+            l->tts_stream_id = 0;
+            l->tts_len = 0;
+            chat_queue_event(l, MUSE_CHAT_STATUS, "TTS stream reset");
+            return 0;
+        } else {
+            return 0;
+        }
+        if (b && bl) {
+            if (l->tts_len + bl > 4 * 1024 * 1024) {
+                l->tts_stream_id = 0;
+                l->tts_len = 0;
+                chat_queue_event(l, MUSE_CHAT_STATUS, "TTS too large");
+                return 0;
+            }
+            if (l->tts_len + bl > l->tts_cap) {
+                size_t cap = (l->tts_len + bl) * 2;
+                uint8_t *nb = realloc(l->tts_buf, cap);
+                if (!nb) return 0;
+                l->tts_buf = nb;
+                l->tts_cap = cap;
+            }
+            memcpy(l->tts_buf + l->tts_len, b, bl);
+            l->tts_len += bl;
+        }
+        if (end_body) {
+            l->tts_stream_id = 0;
+            if (l->tts_len > 0) {
+                uint8_t *mp3 = malloc(l->tts_len);
+                if (mp3) {
+                    memcpy(mp3, l->tts_buf, l->tts_len);
+                    chat_diag(l, "chat diag tts done");
+                    chat_queue_audio(l, mp3, l->tts_len);
+                }
+            } else {
+                chat_queue_event(l, MUSE_CHAT_STATUS, "TTS empty");
+            }
+            l->tts_len = 0;
+        }
+        return 0;
+    }
+    if (stream_id != l->control_stream_id) return 0;
     const uint8_t *body = NULL;
     size_t body_len = 0;
     if (kind == MUSE_FRAME_RESPONSE) {
@@ -465,7 +1296,7 @@ int muse_link_step(muse_link *l) {
                     now - l->last_refresh_attempt_ms >= TOKEN_RETRY_MS)) {
             l->refresh_attempted = 1;
             l->last_refresh_attempt_ms = now;
-            char host[256], det[256];
+            char host[256], det[512];
             api_host(l, host, sizeof(host));
             snprintf(det, sizeof(det), "refreshing token (%s)", host);
             set_state(l, MUSE_LINK_REFRESH, det);
@@ -484,14 +1315,17 @@ int muse_link_step(muse_link *l) {
                          status == 0 && api.last_error[0]
                              ? api.last_error
                              : "failed");
-                if (status != 0)
+                if (status != 0 && api.last_error[0])
+                    snprintf(det, sizeof(det), "token refresh %s",
+                             api.last_error);
+                else if (status != 0)
                     snprintf(det, sizeof(det),
                              "token refresh failed (HTTP %d)", status);
                 link_log(l, MUSE_LINK_REFRESH, det);
             }
         }
         {
-            char host[256], det[256];
+            char host[256], det[512];
             api_host(l, host, sizeof(host));
             snprintf(det, sizeof(det), "fetching VMs (%s)", host);
             set_state(l, MUSE_LINK_FETCH_VMS, det);
@@ -500,6 +1334,7 @@ int muse_link_step(muse_link *l) {
     }
 
     case MUSE_LINK_FETCH_VMS: {
+        link_crumb(l, "crumb: fetch_vms start");
         muse_api_client api = api_client(l);
         int status = 0;
         int count = muse_api_fetch_vms(&api, l->pairing, l->vms, MAX_VMS,
@@ -521,6 +1356,9 @@ int muse_link_step(muse_link *l) {
                 if (rs == 0 && api.last_error[0])
                     snprintf(why, sizeof(why), "token refresh: %s",
                              api.last_error);
+                else if (api.last_error[0])
+                    snprintf(why, sizeof(why), "token refresh %s",
+                             api.last_error);
                 else
                     snprintf(why, sizeof(why),
                              "token refresh failed (HTTP %d)", rs);
@@ -537,6 +1375,7 @@ int muse_link_step(muse_link *l) {
                          status);
             return enter_backoff(l, why, status == 401);
         }
+        link_crumb(l, "crumb: fetch_vms done");
         l->token_rejected_once = 0;
         l->vm_count = count;
         l->vm_index = muse_api_choose_vm(
@@ -548,23 +1387,41 @@ int muse_link_step(muse_link *l) {
     }
 
     case MUSE_LINK_CONNECT_WS: {
-        char noise_host[256], url[640];
+        char noise_host[256], url[1024], vm_q[384];
         muse_pairing_noise_host(l->pairing, noise_host, sizeof(noise_host));
-        /* vm_id is [A-Za-z0-9-] by construction; no escaping needed */
+        quote_component(l->vms[l->vm_index].vm_id, vm_q, sizeof(vm_q));
         snprintf(url, sizeof(url), "wss://%s/v1/noise?vm_id=%s",
-                 noise_host, l->vms[l->vm_index].vm_id);
+                 noise_host, vm_q);
+        {
+            char det[512];
+            snprintf(det, sizeof(det),
+                     "WSS diag vm_count=%d vm_id=%s vm_name=%s "
+                     "token_len=%lu noise_host=%s",
+                     l->vm_count, l->vms[l->vm_index].vm_id,
+                     l->vms[l->vm_index].vm_name,
+                     (unsigned long)strlen(l->vms[l->vm_index].vm_auth_token),
+                     noise_host);
+            link_log(l, MUSE_LINK_CONNECT_WS, det);
+        }
         {
             char det[256];
             snprintf(det, sizeof(det), "connecting WSS (%s)", noise_host);
             set_state(l, MUSE_LINK_CONNECT_WS, det);
         }
+        link_crumb(l, "crumb: WSS connect start");
         int status = 0;
-        char ws_err[192] = "";
+        char ws_err[768] = "";
         l->ws = muse_ws_connect(l->cfg.factory, l->cfg.factory_ctx,
                                 l->cfg.destroy, url,
                                 l->vms[l->vm_index].vm_auth_token,
                                 l->cfg.timeout_ms, &status,
                                 ws_err, sizeof(ws_err));
+        {
+            char det[128];
+            snprintf(det, sizeof(det), "crumb: WSS upgrade status=%d",
+                     status);
+            link_crumb(l, det);
+        }
         if (!l->ws) {
             if (status >= 500) {
                 uint64_t now = now_ms(l);
@@ -584,9 +1441,10 @@ int muse_link_step(muse_link *l) {
                 }
                 return enter_backoff(l, "VM unreachable; wake sent", 0);
             }
-            char why[256];
-            if (status == 0 && ws_err[0])
-                snprintf(why, sizeof(why), "WSS: %s", ws_err);
+            char why[512];
+            if (ws_err[0])
+                snprintf(why, sizeof(why), "WSS upgrade failed (HTTP %d) %s",
+                         status, ws_err);
             else
                 snprintf(why, sizeof(why), "WSS upgrade failed (HTTP %d)",
                          status);
@@ -597,28 +1455,88 @@ int muse_link_step(muse_link *l) {
     }
 
     case MUSE_LINK_NOISE: {
+        link_crumb(l, "crumb: noise start");
+        char diag[512];
         uint8_t s_priv[32], e_priv[32];
         if (muse_rng_bytes(s_priv, 32) != 0 ||
             muse_rng_bytes(e_priv, 32) != 0)
-            return enter_backoff(l, "RNG failed", 0);
+            return enter_backoff(l, "Noise: RNG failed", 0);
         muse_noise_xx noise;
         uint8_t msg[256];
         static uint8_t in[MUSE_WS_MAX_MESSAGE];
-        int ok = muse_noise_initiator_init(&noise, s_priv, e_priv) == 0;
-        int n = ok ? muse_noise_write_msg1(&noise, NULL, 0, msg) : -1;
-        ok = ok && n == 32 &&
-             muse_ws_send_binary(l->ws, msg, (size_t)n,
-                                 l->cfg.timeout_ms) == 0;
+        int init_rc = muse_noise_initiator_init(&noise, s_priv, e_priv);
+        int n1 = init_rc == 0
+                     ? muse_noise_write_msg1(&noise, NULL, 0, msg) : -1;
+        int send1_rc = (n1 == 32)
+            ? muse_ws_send_binary(l->ws, msg, (size_t)n1,
+                                  l->cfg.timeout_ms)
+            : -99;
+        snprintf(diag, sizeof(diag),
+                 "Noise diag init_rc=%d msg1_len=%d send1_rc=%d",
+                 init_rc, n1, send1_rc);
+        link_crumb(l, diag);
+        if (send1_rc != 0) {
+            snprintf(diag, sizeof(diag),
+                     "Noise: msg1 send failed (len=%d rc=%d)", n1, send1_rc);
+            return enter_backoff(l, diag, 0);
+        }
         int is_text = 0;
-        int rn = ok ? muse_ws_recv(l->ws, in, sizeof(in), &is_text,
-                                   l->cfg.timeout_ms) : -1;
-        ok = ok && rn == 96 && !is_text &&
-             muse_noise_read_msg2(&noise, in, (size_t)rn, NULL) == 0;
-        n = ok ? muse_noise_write_msg3(&noise, NULL, 0, msg) : -1;
-        ok = ok && n == 64 &&
-             muse_ws_send_binary(l->ws, msg, (size_t)n,
-                                 l->cfg.timeout_ms) == 0;
-        if (!ok) return enter_backoff(l, "Noise handshake failed", 0);
+        int rn = muse_ws_recv(l->ws, in, sizeof(in), &is_text,
+                              l->cfg.timeout_ms);
+        char hex[49] = "";
+        if (rn > 0) {
+            static const char hd[] = "0123456789abcdef";
+            int hn = rn < 16 ? rn : 16;
+            for (int i = 0; i < hn; i++) {
+                hex[i * 2] = hd[in[i] >> 4];
+                hex[i * 2 + 1] = hd[in[i] & 15];
+            }
+            hex[hn * 2] = 0;
+        }
+        snprintf(diag, sizeof(diag),
+                 "Noise diag recv rn=%d text=%d opcode=%d close=%d head=%s",
+                 rn, is_text, muse_ws_last_opcode(l->ws),
+                 muse_ws_last_close_code(l->ws), hex);
+        link_crumb(l, diag);
+        if (rn < 0 || is_text) {
+            snprintf(diag, sizeof(diag),
+                     "Noise: recv rn=%d text=%d opcode=%d close=%d head=%s",
+                     rn, is_text, muse_ws_last_opcode(l->ws),
+                     muse_ws_last_close_code(l->ws), hex);
+            return enter_backoff(l, diag, 0);
+        }
+        /* msg2 is 96 bytes with an empty payload; the official
+         * client accepts a longer msg2 carrying a payload
+         * (read_message2), so do not require exactly 96. */
+        if (rn < 96) {
+            snprintf(diag, sizeof(diag),
+                     "Noise: msg2 too short rn=%d head=%s", rn, hex);
+            return enter_backoff(l, diag, 0);
+        }
+        int read2_rc = muse_noise_read_msg2(&noise, in, (size_t)rn, NULL);
+        snprintf(diag, sizeof(diag),
+                 "Noise diag read_msg2 rc=%d payload_len=%d",
+                 read2_rc, rn - 96);
+        link_crumb(l, diag);
+        if (read2_rc < 0) {
+            snprintf(diag, sizeof(diag),
+                     "Noise: read_msg2 failed rc=%d rn=%d head=%s",
+                     read2_rc, rn, hex);
+            return enter_backoff(l, diag, 0);
+        }
+        int n3 = muse_noise_write_msg3(&noise, NULL, 0, msg);
+        int send3_rc = (n3 == 64)
+            ? muse_ws_send_binary(l->ws, msg, (size_t)n3,
+                                  l->cfg.timeout_ms)
+            : -99;
+        snprintf(diag, sizeof(diag),
+                 "Noise diag msg3_len=%d send3_rc=%d", n3, send3_rc);
+        link_crumb(l, diag);
+        if (send3_rc != 0) {
+            snprintf(diag, sizeof(diag),
+                     "Noise: msg3 send failed (len=%d rc=%d)", n3, send3_rc);
+            return enter_backoff(l, diag, 0);
+        }
         muse_noise_split(&noise, &l->send_cipher, &l->recv_cipher);
         l->next_stream_id = 1;
         set_state(l, MUSE_LINK_REGISTER, "opening control stream");
@@ -626,6 +1544,7 @@ int muse_link_step(muse_link *l) {
     }
 
     case MUSE_LINK_REGISTER: {
+        link_crumb(l, "crumb: register start");
         /* open control stream (end_body=false), then link.register */
         muse_header hdr = {"Content-Type", "application/json"};
         uint8_t app[512], frame[1024];
@@ -663,7 +1582,34 @@ int muse_link_step(muse_link *l) {
     }
 
     case MUSE_LINK_IDLE: {
+        char *outgoing = NULL;
+        uint8_t *voice = NULL;
+        size_t voice_len = 0;
+        pthread_mutex_lock(&l->lock);
+        if (!l->chat_turn_active && l->voice_outgoing) {
+            voice = l->voice_outgoing;
+            voice_len = l->voice_outgoing_len;
+            l->voice_outgoing = NULL;
+            l->voice_outgoing_len = 0;
+        } else if (l->chat_outgoing && !l->chat_turn_active) {
+            outgoing = l->chat_outgoing;
+            l->chat_outgoing = NULL;
+        }
+        pthread_mutex_unlock(&l->lock);
+        if (outgoing || voice) {
+            int crc = chat_start_turn(l, outgoing, voice, voice_len);
+            if (crc > 0) return enter_backoff(l, "connection lost", 0);
+        }
         int rc = pump_once(l, 250);
+        if (rc == 0 && l->chat_turn_active && l->chat_terminal_seen &&
+            now_ms(l) - l->chat_last_event_ms > 3000) {
+            chat_diag(l, "chat diag done (terminal + quiet)");
+            chat_finish_turn(l, "");
+        }
+        if (rc == 0 && l->chat_turn_active &&
+            now_ms(l) - l->chat_last_event_ms > 120000) {
+            chat_fail_turn(l, "chat reply timed out");
+        }
         if (rc == 3) { close_session(l); return 5000; }
         if (rc != 0)
             return enter_backoff(l, "connection lost", rc == 2);

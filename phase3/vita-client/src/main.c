@@ -1,5 +1,5 @@
 /*
- * Muse Gadget for PS Vita - Phase 3 milestone 2.
+ * Muse Gadget for PS Vita - Phase 4 chat UI.
  *
  * Boot: protocol self-tests (8 checks, as milestone 1), then the
  * link state machine runs on a worker thread: refresh -> fetch_vms
@@ -23,6 +23,13 @@
 #include <psp2/net/net.h>
 #include <psp2/net/netctl.h>
 #include <psp2/sysmodule.h>
+#include <psp2/ime_dialog.h>
+#include <psp2/apputil.h>
+#include <psp2/touch.h>
+#include <psp2/audioin.h>
+#include <psp2/audioout.h>
+#include "../third_party/minimp3/minimp3.h"
+#include <stdlib.h>
 
 #define MAX_RESULTS 16
 static char results[MAX_RESULTS][64];
@@ -153,18 +160,483 @@ static int link_thread(SceSize args, void *argp) {
     return 0;
 }
 
-static char net_mem[1024 * 1024] __attribute__((aligned(16)));
+static char net_mem[256 * 1024] __attribute__((aligned(16)));
+
+
+/* ------------------------------------------------ chat UI */
+#define MAX_MSGS 32
+#define MSG_TEXT_CAP 4096
+typedef struct { int from_user; char text[MSG_TEXT_CAP]; } chat_msg;
+static chat_msg *msgs; /* heap: keep BSS small for vita-elf-create */
+static int nmsgs = 0;
+static int scroll_px = 0;      /* 0 = pinned to bottom */
+static int waiting_reply = 0;
+static char status_line[256] = "";
+
+static void add_msg(int from_user, const char *text) {
+    if (nmsgs == MAX_MSGS) {
+        memmove(&msgs[0], &msgs[1], sizeof(chat_msg) * (MAX_MSGS - 1));
+        nmsgs--;
+    }
+    msgs[nmsgs].from_user = from_user;
+    snprintf(msgs[nmsgs].text, MSG_TEXT_CAP, "%s", text ? text : "");
+    nmsgs++;
+    scroll_px = 0;
+}
+static void append_reply(const char *delta) {
+    if (nmsgs == 0 || msgs[nmsgs - 1].from_user)
+        add_msg(0, "");
+    size_t cur = strlen(msgs[nmsgs - 1].text);
+    snprintf(msgs[nmsgs - 1].text + cur, MSG_TEXT_CAP - cur, "%s", delta);
+    scroll_px = 0;
+}
+static void set_reply_final(const char *text) {
+    if (!text || !*text) return;
+    if (nmsgs == 0 || msgs[nmsgs - 1].from_user)
+        add_msg(0, text);
+    else
+        snprintf(msgs[nmsgs - 1].text, MSG_TEXT_CAP, "%s", text);
+    scroll_px = 0;
+}
+
+static int in_cjk_group(unsigned int c) {
+    return c >= 0x2E80;
+}
+static int in_latin_group(unsigned int c) {
+    return c < 0x2E80;
+}
+
+/* Wrap UTF-8 text to max_width px; returns line count, fills lines. */
+#define MAX_LINES 128
+static char wrap_lines[MAX_LINES][384];
+static int wrap_text(vita2d_pgf *font, float scale, const char *text,
+                     int max_width) {
+    int nlines = 0;
+    const char *p = text;
+    while (*p && nlines < MAX_LINES) {
+        if (*p == '\n') {
+            wrap_lines[nlines][0] = 0;
+            nlines++;
+            p++;
+            continue;
+        }
+        /* take chars until width exceeded or newline */
+        char line[512];
+        int len = 0;
+        const char *q = p;
+        const char *last_break = NULL;
+        int last_break_len = 0;
+        while (*q && *q != '\n' && len < 500) {
+            int clen = 1;
+            unsigned char c = (unsigned char)*q;
+            if (c >= 0xF0) clen = 4;
+            else if (c >= 0xE0) clen = 3;
+            else if (c >= 0xC0) clen = 2;
+            if (len + clen >= 511) break;
+            memcpy(line + len, q, (size_t)clen);
+            len += clen;
+            line[len] = 0;
+            if (vita2d_pgf_text_width(font, scale, line) > max_width) {
+                len -= clen;
+                line[len] = 0;
+                if (last_break && last_break > p &&
+                    vita2d_pgf_text_width(font, scale, line) > max_width / 2) {
+                    /* break at last space if reasonable */
+                    len = last_break_len;
+                    line[len] = 0;
+                    q = last_break + 1;
+                }
+                break;
+            }
+            if (*q == ' ') { last_break = q; last_break_len = len - 1; }
+            q += clen;
+        }
+        if (len == 0 && *q && *q != '\n') { /* single char too wide */
+            line[0] = *q; line[1] = 0; len = 1; q++;
+        }
+        snprintf(wrap_lines[nlines], sizeof(wrap_lines[nlines]),
+                 "%s", line);
+        nlines++;
+        p = q;
+        while (*p == ' ' && p > text && p[-1] != '\n') p++;
+        if (*p == '\n') p++;
+    }
+    if (nlines == 0) { wrap_lines[0][0] = 0; nlines = 1; }
+    return nlines;
+}
+
+/* IME input (UTF-16 buffer, converted to UTF-8 on enter) */
+static uint16_t ime_title[64];
+static uint16_t ime_initial[512];
+static uint16_t ime_buffer[512];
+static int ime_open = 0;
+static int ime_last_status = -1;
+static unsigned long ime_frame = 0;
+
+/* IME breadcrumbs share link.log. They deliberately contain only
+ * lifecycle/status codes, never the typed text, so a frozen dialog
+ * can be localized from the last line after a forced reboot. */
+static void ime_log(const char *msg) {
+    char line[256];
+    int n = snprintf(line, sizeof(line), "[%lu] ime diag %s\n",
+                     (unsigned long)muse_now_unix(), msg);
+    if (n < 0) return;
+    if (n >= (int)sizeof(line)) n = (int)sizeof(line) - 1;
+    muse_file_append("ux0:/data/muse/link.log", line, (size_t)n);
+}
+
+static void utf8_to_utf16(const char *in, uint16_t *out, int cap) {
+    int o = 0;
+    const unsigned char *p = (const unsigned char *)in;
+    while (*p && o < cap - 1) {
+        unsigned int cp;
+        if (*p < 0x80) { cp = *p++; }
+        else if ((*p & 0xE0) == 0xC0) {
+            cp = (*p++ & 0x1F) << 6; cp |= (*p++ & 0x3F);
+        } else if ((*p & 0xF0) == 0xE0) {
+            cp = (*p++ & 0x0F) << 12; cp |= (*p++ & 0x3F) << 6;
+            cp |= (*p++ & 0x3F);
+        } else {
+            cp = (*p++ & 0x07) << 18; cp |= (*p++ & 0x3F) << 12;
+            cp |= (*p++ & 0x3F) << 6; cp |= (*p++ & 0x3F);
+        }
+        if (cp >= 0x10000) {
+            cp -= 0x10000;
+            if (o < cap - 2) {
+                out[o++] = (uint16_t)(0xD800 + (cp >> 10));
+                out[o++] = (uint16_t)(0xDC00 + (cp & 0x3FF));
+            }
+        } else {
+            out[o++] = (uint16_t)cp;
+        }
+    }
+    out[o] = 0;
+}
+static void utf16_to_utf8(const uint16_t *in, char *out, int cap) {
+    int o = 0;
+    for (int i = 0; in[i] && o < cap - 4; i++) {
+        unsigned int cp = in[i];
+        if (cp >= 0xD800 && cp <= 0xDBFF && in[i + 1] >= 0xDC00 &&
+            in[i + 1] <= 0xDFFF) {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (in[i + 1] - 0xDC00);
+            i++;
+        }
+        if (cp < 0x80) out[o++] = (char)cp;
+        else if (cp < 0x800) {
+            out[o++] = (char)(0xC0 | (cp >> 6));
+            out[o++] = (char)(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            out[o++] = (char)(0xE0 | (cp >> 12));
+            out[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[o++] = (char)(0x80 | (cp & 0x3F));
+        } else {
+            out[o++] = (char)(0xF0 | (cp >> 18));
+            out[o++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+            out[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[o++] = (char)(0x80 | (cp & 0x3F));
+        }
+    }
+    out[o] = 0;
+}
+
+static void ime_start(void) {
+    SceImeDialogParam param;
+    sceImeDialogParamInit(&param);
+    utf8_to_utf16("傳訊息給 Muse", ime_title, 64);
+    ime_initial[0] = 0;
+    ime_buffer[0] = 0;
+    param.supportedLanguages =
+        SCE_IME_LANGUAGE_TRADITIONAL_CHINESE |
+        SCE_IME_LANGUAGE_SIMPLIFIED_CHINESE |
+        SCE_IME_LANGUAGE_ENGLISH |
+        SCE_IME_LANGUAGE_JAPANESE;
+    /* Aligned field-by-field with the official VitaSDK ime sample
+     * (~/vitasdk/share/gcc-arm-vita-eabi/samples/ime/src/main.c);
+     * only title and supportedLanguages differ. Firmware 3.65
+     * rejected our earlier deviations one by one despite valid
+     * header enums: textBoxMode WITH_CLEAR ->
+     * SCE_IME_DIALOG_ERROR_INVALID_TEXT_BOX_MODE (0x80102004),
+     * enterLabel SEND (+ MULTILINE) ->
+     * SCE_IME_ERROR_INVALID_ENTER_LABEL (0x8010071C). So: option 0
+     * (no MULTILINE), dialogMode/enterLabel left at ParamInit
+     * defaults (sample does not set them), languagesForced TRUE. */
+    param.languagesForced = SCE_TRUE;
+    param.type = SCE_IME_TYPE_DEFAULT;
+    param.option = 0;
+    param.textBoxMode = SCE_IME_DIALOG_TEXTBOX_MODE_DEFAULT;
+    param.title = ime_title;
+    param.maxTextLength = 500;
+    param.initialText = ime_initial;
+    param.inputTextBuffer = ime_buffer;
+    /* Common dialog config is set once at startup (see main):
+     * sceCommonDialogConfigParamInit alone leaves language =
+     * SCE_SYSTEM_PARAM_LANG_MAX_VALUE, which the firmware rejects
+     * with SCE_COMMON_DIALOG_ERROR_INVALID_LANGUAGE (0x80020431);
+     * real system language/enter-button values must be filled in. */
+    ime_log("init start (outside drawing scene)");
+    int rc = sceImeDialogInit(&param);
+    {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "init rc=0x%08X", (unsigned int)rc);
+        ime_log(msg);
+    }
+    if (rc >= 0) {
+        ime_open = 1;
+        ime_last_status = -1;
+        ime_frame = 0;
+    } else {
+        snprintf(status_line, sizeof(status_line),
+                 "IME failed to open (0x%08X)", (unsigned int)rc);
+    }
+}
+
+/* ------------------------------------------------ voice (00.40)
+ * Push-to-talk: hold SELECT, built-in mic 16 kHz S16 mono
+ * (official microphone sample parameters), release to send as a
+ * WAV voice note via muse_link_send_voice (output_modality
+ * "voice"); the spoken reply arrives as MUSE_CHAT_AUDIO (TTS
+ * MP3) and is decoded with minimp3 to sceAudioOut. Recording is
+ * only sent to Muse, never to a third party; a copy is kept at
+ * ux0:/data/muse/voice.wav for verification. */
+#define VOICE_RATE 16000
+#define VOICE_GRAIN 256
+#define VOICE_MAX_SAMPLES (VOICE_RATE * 30)
+static int16_t *voice_pcm = NULL;
+static int voice_samples = 0;
+static int voice_port = -1;
+static int voice_recording = 0;
+
+static void voice_log(const char *msg) {
+    char line[256];
+    int n = snprintf(line, sizeof(line), "[%lu] voice diag %s\n",
+                     (unsigned long)muse_now_unix(), msg);
+    if (n < 0) return;
+    if (n >= (int)sizeof(line)) n = (int)sizeof(line) - 1;
+    muse_file_append("ux0:/data/muse/link.log", line, (size_t)n);
+}
+
+static void voice_record_start(void) {
+    if (voice_recording || waiting_reply) return;
+    if (!voice_pcm)
+        voice_pcm = malloc(sizeof(int16_t) * VOICE_MAX_SAMPLES);
+    if (!voice_pcm) return;
+    voice_port = sceAudioInOpenPort(SCE_AUDIO_IN_PORT_TYPE_VOICE,
+                                    VOICE_GRAIN, VOICE_RATE,
+                                    SCE_AUDIO_IN_PARAM_FORMAT_S16_MONO);
+    if (voice_port < 0) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "mic open failed 0x%08X",
+                 (unsigned int)voice_port);
+        voice_log(msg);
+        snprintf(status_line, sizeof(status_line),
+                 "mic failed (0x%08X)", (unsigned int)voice_port);
+        voice_port = -1;
+        return;
+    }
+    voice_samples = 0;
+    voice_recording = 1;
+    voice_log("record start");
+    snprintf(status_line, sizeof(status_line),
+             "錄音中…放開 SELECT 送出");
+}
+static void voice_record_pump(void) {
+    if (!voice_recording) return;
+    /* one grain blocks ~16 ms; two per frame keeps up */
+    for (int i = 0; i < 2; i++) {
+        if (voice_samples + VOICE_GRAIN > VOICE_MAX_SAMPLES) return;
+        if (sceAudioInInput(voice_port,
+                            voice_pcm + voice_samples) != 0)
+            return;
+        voice_samples += VOICE_GRAIN;
+    }
+}
+static void put_u32le(uint8_t *p, uint32_t v) {
+    p[0] = v & 0xFF; p[1] = (v >> 8) & 0xFF;
+    p[2] = (v >> 16) & 0xFF; p[3] = (v >> 24) & 0xFF;
+}
+static void put_u16le(uint8_t *p, uint16_t v) {
+    p[0] = v & 0xFF; p[1] = (v >> 8) & 0xFF;
+}
+static void voice_record_stop_send(void) {
+    if (!voice_recording) return;
+    voice_recording = 0;
+    sceAudioInReleasePort(voice_port);
+    voice_port = -1;
+    char msg[128];
+    snprintf(msg, sizeof(msg), "record stop samples=%d", voice_samples);
+    voice_log(msg);
+    if (voice_samples < VOICE_RATE / 3) {
+        snprintf(status_line, sizeof(status_line),
+                 "錄音太短，已取消");
+        return;
+    }
+    size_t data_len = (size_t)voice_samples * 2;
+    uint8_t *wav = malloc(44 + data_len);
+    if (!wav) return;
+    memcpy(wav, "RIFF", 4);
+    put_u32le(wav + 4, (uint32_t)(36 + data_len));
+    memcpy(wav + 8, "WAVEfmt ", 8);
+    put_u32le(wav + 16, 16);
+    put_u16le(wav + 20, 1);                 /* PCM */
+    put_u16le(wav + 22, 1);                 /* mono */
+    put_u32le(wav + 24, VOICE_RATE);
+    put_u32le(wav + 28, VOICE_RATE * 2);
+    put_u16le(wav + 32, 2);
+    put_u16le(wav + 34, 16);
+    memcpy(wav + 36, "data", 4);
+    put_u32le(wav + 40, (uint32_t)data_len);
+    memcpy(wav + 44, voice_pcm, data_len);
+    /* local verification copy (user's own device only) */
+    {
+        SceUID fd = sceIoOpen("ux0:/data/muse/voice.wav",
+                              SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC,
+                              0777);
+        if (fd >= 0) {
+            sceIoWrite(fd, wav, 44 + data_len);
+            sceIoClose(fd);
+        }
+    }
+    if (muse_link_send_voice(g_link, wav, 44 + data_len) != 0) {
+        snprintf(status_line, sizeof(status_line),
+                 "busy: wait for the current reply");
+        free(wav);
+        return;
+    }
+    free(wav);
+    add_msg(1, "[語音訊息]");
+    waiting_reply = 1;
+    status_line[0] = 0;
+    voice_log("voice note queued");
+}
+
+/* TTS playback on its own thread so UI/link keep running. */
+static uint8_t *play_mp3 = NULL;
+static size_t play_mp3_len = 0;
+static volatile int play_busy = 0;
+static int play_thread(SceSize args, void *argp) {
+    (void)args; (void)argp;
+    mp3dec_t dec;
+    mp3dec_init(&dec);
+    static int16_t pcm[MINIMP3_MAX_SAMPLES_PER_FRAME];
+    static int16_t out_buf[1024 * 2];
+    int out_fill = 0;      /* samples per channel buffered */
+    int port = -1, channels = 1, hz = 24000;
+    size_t off = 0;
+    while (off < play_mp3_len) {
+        mp3dec_frame_info_t info;
+        int samples = mp3dec_decode_frame(
+            &dec, play_mp3 + off, (int)(play_mp3_len - off), pcm,
+            &info);
+        if (info.frame_bytes <= 0) break;
+        off += (size_t)info.frame_bytes;
+        if (samples <= 0) continue;
+        if (port < 0) {
+            channels = info.channels == 2 ? 2 : 1;
+            hz = info.hz;
+            port = sceAudioOutOpenPort(
+                SCE_AUDIO_OUT_PORT_TYPE_BGM, 1024, hz,
+                channels == 2 ? SCE_AUDIO_OUT_MODE_STEREO
+                              : SCE_AUDIO_OUT_MODE_MONO);
+            if (port < 0) {
+                char msg[128];
+                snprintf(msg, sizeof(msg),
+                         "audio out open failed 0x%08X hz=%d ch=%d",
+                         (unsigned int)port, hz, channels);
+                voice_log(msg);
+                break;
+            }
+            int vol[2] = {SCE_AUDIO_OUT_MAX_VOL,
+                          SCE_AUDIO_OUT_MAX_VOL};
+            sceAudioOutSetVolume(
+                port,
+                SCE_AUDIO_VOLUME_FLAG_L_CH |
+                    SCE_AUDIO_VOLUME_FLAG_R_CH,
+                vol);
+            char msg[96];
+            snprintf(msg, sizeof(msg), "tts play hz=%d ch=%d", hz,
+                     channels);
+            voice_log(msg);
+        }
+        int done = 0;
+        while (done < samples) {
+            int take = 1024 - out_fill;
+            if (take > samples - done) take = samples - done;
+            memcpy(out_buf + out_fill * channels,
+                   pcm + done * channels,
+                   (size_t)take * channels * sizeof(int16_t));
+            out_fill += take;
+            done += take;
+            if (out_fill == 1024) {
+                sceAudioOutOutput(port, out_buf);
+                out_fill = 0;
+            }
+        }
+    }
+    if (port >= 0) {
+        if (out_fill > 0) {
+            memset(out_buf + out_fill * channels, 0,
+                   (size_t)(1024 - out_fill) * channels *
+                       sizeof(int16_t));
+            sceAudioOutOutput(port, out_buf);
+        }
+        sceAudioOutReleasePort(port);
+    }
+    free(play_mp3);
+    play_mp3 = NULL;
+    play_mp3_len = 0;
+    play_busy = 0;
+    voice_log("tts play done");
+    return 0;
+}
+static void voice_play_mp3(uint8_t *data, size_t len) {
+    if (play_busy) { free(data); return; }
+    play_mp3 = data;
+    play_mp3_len = len;
+    play_busy = 1;
+    SceUID thid = sceKernelCreateThread("muse_tts", play_thread,
+                                        0x10000100, 0x40000, 0, 0,
+                                        NULL);
+    if (thid < 0 || sceKernelStartThread(thid, 0, NULL) < 0) {
+        free(play_mp3);
+        play_mp3 = NULL;
+        play_busy = 0;
+        snprintf(status_line, sizeof(status_line),
+                 "TTS playback failed to start");
+    } else {
+        snprintf(status_line, sizeof(status_line), "播放語音回覆…");
+    }
+}
+
+static void send_user_text(const char *text) {
+    if (!text || !*text) return;
+    if (muse_link_send_chat(g_link, text) != 0) {
+        snprintf(status_line, sizeof(status_line),
+                 "busy: wait for the current reply");
+        return;
+    }
+    add_msg(1, text);
+    waiting_reply = 1;
+    status_line[0] = 0;
+}
 
 int main(int argc, char *argv[]) {
     (void)argc; (void)argv;
+    msgs = calloc(MAX_MSGS, sizeof(chat_msg));
     run_self_tests();
 
     sceSysmoduleLoadModule(SCE_SYSMODULE_NET);
+    sceSysmoduleLoadModule(SCE_SYSMODULE_IME);
+    sceSysmoduleLoadModule(SCE_SYSMODULE_APPUTIL);
+    {
+        SceAppUtilInitParam init_param;
+        SceAppUtilBootParam boot_param;
+        memset(&init_param, 0, sizeof(init_param));
+        memset(&boot_param, 0, sizeof(boot_param));
+        sceAppUtilInit(&init_param, &boot_param);
+    }
     SceNetInitParam net_param = {net_mem, sizeof(net_mem), 0};
-    int net_rc = sceNetInit(&net_param);
-    int netctl_rc = sceNetCtlInit();
-    (void)net_rc; (void)netctl_rc; /* failures surface via detail/log:
-                                      Wi-Fi not connected (netctl ...) */
+    sceNetInit(&net_param);
+    sceNetCtlInit();
     muse_ensure_dir("ux0:/data");
     muse_ensure_dir("ux0:/data/muse");
 
@@ -174,7 +646,7 @@ int main(int argc, char *argv[]) {
     cfg.factory = tls_factory;
     cfg.destroy = tls_destroy;
     cfg.display_name = "PS Vita";
-    cfg.version = "0.2.1";
+    cfg.version = "0.4.0";
     cfg.timeout_ms = 15000;
     g_link = muse_link_create(&cfg);
     SceUID thid = sceKernelCreateThread("muse_link", link_thread,
@@ -183,53 +655,304 @@ int main(int argc, char *argv[]) {
 
     vita2d_init();
     vita2d_set_clear_color(RGBA8(0x10, 0x10, 0x18, 0xFF));
-    vita2d_pgf *font = vita2d_load_default_pgf();
+    vita2d_system_pgf_config font_cfgs[2] = {
+        {SCE_FONT_LANGUAGE_CHINESE, in_cjk_group},
+        {SCE_FONT_LANGUAGE_LATIN, in_latin_group},
+    };
+    vita2d_pgf *font = vita2d_load_system_pgf(2, font_cfgs);
+    if (!font) font = vita2d_load_default_pgf();
+    /* Configure common dialog once, after GXM is up (vita2d_init),
+     * with the real system language / enter-button assignment.
+     * ConfigParamInit's MAX_VALUE sentinels are rejected by the
+     * firmware (0x80020431 INVALID_LANGUAGE). */
+    {
+        SceCommonDialogConfigParam config;
+        sceCommonDialogConfigParamInit(&config);
+        int lang = -1, enter = -1;
+        if (sceAppUtilSystemParamGetInt(SCE_SYSTEM_PARAM_ID_LANG,
+                                        &lang) >= 0 &&
+            lang >= 0 && lang < (int)SCE_SYSTEM_PARAM_LANG_TURKISH + 1)
+            config.language = (SceSystemParamLang)lang;
+        else
+            config.language = SCE_SYSTEM_PARAM_LANG_CHINESE_T;
+        if (sceAppUtilSystemParamGetInt(SCE_SYSTEM_PARAM_ID_ENTER_BUTTON,
+                                        &enter) >= 0 &&
+            (enter == SCE_SYSTEM_PARAM_ENTER_BUTTON_CIRCLE ||
+             enter == SCE_SYSTEM_PARAM_ENTER_BUTTON_CROSS))
+            config.enterButtonAssign =
+                (SceSystemParamEnterButtonAssign)enter;
+        else
+            config.enterButtonAssign = SCE_SYSTEM_PARAM_ENTER_BUTTON_CIRCLE;
+        int crc = sceCommonDialogSetConfigParam(&config);
+        if (crc < 0)
+            snprintf(status_line, sizeof(status_line),
+                     "dialog config failed (0x%08X)",
+                     (unsigned int)crc);
+    }
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
+    sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT,
+                             SCE_TOUCH_SAMPLING_STATE_START);
 
+    unsigned int prev_buttons = 0;
+    int touch_prev_y = -1;
     while (1) {
         SceCtrlData pad;
         sceCtrlPeekBufferPositive(0, &pad, 1);
-        if (pad.buttons & SCE_CTRL_START) break;
+        unsigned int pressed = pad.buttons & ~prev_buttons;
+        prev_buttons = pad.buttons;
+        /* While the IME dialog is up it owns the screen/GXM surface;
+         * exiting under it crashes the GPU driver. Close IME first. */
+        if ((pad.buttons & SCE_CTRL_START) && !ime_open) break;
+
+        /* chat events from worker */
+        muse_chat_event ev;
+        while (g_link && muse_link_chat_poll(g_link, &ev)) {
+            if (ev.type == MUSE_CHAT_DELTA) append_reply(ev.text);
+            else if (ev.type == MUSE_CHAT_DONE) {
+                set_reply_final(ev.text);
+                waiting_reply = 0;
+            } else if (ev.type == MUSE_CHAT_ERROR) {
+                snprintf(status_line, sizeof(status_line), "error: %s",
+                         ev.text);
+                waiting_reply = 0;
+            } else if (ev.type == MUSE_CHAT_STATUS && ev.text[0]) {
+                snprintf(status_line, sizeof(status_line), "%s", ev.text);
+            } else if (ev.type == MUSE_CHAT_AUDIO && ev.data) {
+                voice_play_mp3(ev.data, ev.data_len);
+                ev.data = NULL;
+            }
+            free(ev.text);
+            free(ev.data);
+        }
+
+        if (ime_open) {
+            int ime_status = (int)sceImeDialogGetStatus();
+            if (ime_status != ime_last_status) {
+                char msg[96];
+                snprintf(msg, sizeof(msg), "status=%d frame=%lu",
+                         ime_status, ime_frame);
+                ime_log(msg);
+                ime_last_status = ime_status;
+            }
+            if (ime_status == SCE_COMMON_DIALOG_STATUS_FINISHED) {
+                SceImeDialogResult result;
+                memset(&result, 0, sizeof(result));
+                int grc = sceImeDialogGetResult(&result);
+                {
+                    char msg[128];
+                    snprintf(msg, sizeof(msg),
+                             "finished get_result_rc=0x%08X result=%d button=%d",
+                             (unsigned int)grc, result.result,
+                             result.button);
+                    ime_log(msg);
+                }
+                if (result.button == SCE_IME_DIALOG_BUTTON_ENTER) {
+                    char text[2048];
+                    utf16_to_utf8(ime_buffer, text, sizeof(text));
+                    send_user_text(text);
+                }
+                int trc = sceImeDialogTerm();
+                {
+                    char msg[96];
+                    snprintf(msg, sizeof(msg), "term rc=0x%08X",
+                             (unsigned int)trc);
+                    ime_log(msg);
+                }
+                ime_open = 0;
+                ime_last_status = -1;
+            }
+        } else {
+            if (pressed & SCE_CTRL_CIRCLE) ime_start();
+            /* Shortcuts; send_user_text/send_voice reject while a
+             * turn is in flight, so holding/mashing cannot queue
+             * duplicates. */
+            if (pressed & SCE_CTRL_TRIANGLE)
+                send_user_text("今日摘要");
+            if (pressed & SCE_CTRL_SQUARE)
+                send_user_text("待辦提醒");
+            if (pressed & SCE_CTRL_CROSS)
+                send_user_text("天氣如何？");
+            if (pressed & SCE_CTRL_LTRIGGER)
+                send_user_text("股價如何？先顯示 0050 元大台灣50");
+            if ((pressed & SCE_CTRL_RTRIGGER) && !waiting_reply) {
+                nmsgs = 0;
+                scroll_px = 0;
+                snprintf(status_line, sizeof(status_line),
+                         "對話已清除");
+            }
+            /* push-to-talk: hold SELECT to record, release to send */
+            if (pad.buttons & SCE_CTRL_SELECT) {
+                if (!voice_recording) voice_record_start();
+                voice_record_pump();
+            } else if (voice_recording) {
+                voice_record_stop_send();
+            }
+            if (pressed & SCE_CTRL_UP) scroll_px += 60;
+            if (pressed & SCE_CTRL_DOWN) scroll_px -= 60;
+            if (scroll_px < 0) scroll_px = 0;
+            /* touch: tap bottom bar opens IME; drag scrolls */
+            SceTouchData touch;
+            memset(&touch, 0, sizeof(touch));
+            sceTouchPeek(SCE_TOUCH_PORT_FRONT, &touch, 1);
+            if (touch.reportNum > 0) {
+                int ty = touch.report[0].y * 544 / 1088;
+                if (touch_prev_y >= 0) {
+                    scroll_px += ty - touch_prev_y;
+                    if (scroll_px < 0) scroll_px = 0;
+                } else if (ty > 490) {
+                    ime_start();
+                }
+                touch_prev_y = ty;
+            } else {
+                touch_prev_y = -1;
+            }
+        }
+
+        muse_link_state st = MUSE_LINK_UNPAIRED;
+        char detail[256] = "", node[64] = "";
+        if (g_link)
+            muse_link_snapshot(g_link, &st, detail, sizeof(detail),
+                               node, sizeof(node));
 
         vita2d_start_drawing();
         vita2d_clear_screen();
-        vita2d_draw_rectangle(0, 0, 960, 8, RGBA8(0x8B, 0x5C, 0xF6, 0xFF));
-        vita2d_pgf_draw_text(font, 60, 70, RGBA8(0xFF,0xFF,0xFF,0xFF), 1.4f,
-                             "Muse Gadget");
-        char line[192];
-        snprintf(line, sizeof(line), "self-test: %d/%d passed",
+        /* status bar */
+        vita2d_draw_rectangle(0, 0, 960, 44, RGBA8(0x1E, 0x1B, 0x2E, 0xFF));
+        vita2d_draw_rectangle(0, 44, 960, 3, RGBA8(0x8B, 0x5C, 0xF6, 0xFF));
+        char line[320];
+        snprintf(line, sizeof(line), "Muse Gadget  %s%s%s",
+                 muse_link_state_name(st),
+                 node[0] ? "  " : "", node);
+        vita2d_pgf_draw_text(font, 16, 30,
+                             st == MUSE_LINK_IDLE
+                                 ? RGBA8(0x4A,0xDE,0x80,0xFF)
+                                 : RGBA8(0xFF,0xFF,0xFF,0xFF),
+                             0.95f, line);
+        snprintf(line, sizeof(line), "self-test %d/%d",
                  nresults - nfail, nresults);
-        vita2d_pgf_draw_text(font, 60, 115,
+        vita2d_pgf_draw_text(font, 800, 30,
                              nfail ? RGBA8(0xF8,0x71,0x71,0xFF)
-                                   : RGBA8(0x4A,0xDE,0x80,0xFF),
-                             1.0f, line);
-        muse_link_state st = g_link ? muse_link_get_state(g_link)
-                                    : MUSE_LINK_UNPAIRED;
-        snprintf(line, sizeof(line), "state: %s",
-                 muse_link_state_name(st));
-        vita2d_pgf_draw_text(font, 60, 175, RGBA8(0xFF,0xFF,0xFF,0xFF),
-                             1.2f, line);
-        if (g_link && muse_link_detail(g_link)[0])
-            vita2d_pgf_draw_text(font, 60, 220,
-                                 RGBA8(0xC4,0xB5,0xFD,0xFF), 0.8f,
-                                 muse_link_detail(g_link));
-        if (g_link && muse_link_node_id(g_link)[0]) {
-            snprintf(line, sizeof(line), "node: %s",
-                     muse_link_node_id(g_link));
-            vita2d_pgf_draw_text(font, 60, 265,
-                                 RGBA8(0x9C,0xA3,0xAF,0xFF), 0.95f, line);
+                                   : RGBA8(0x9C,0xA3,0xAF,0xFF),
+                             0.8f, line);
+        if (detail[0] && st != MUSE_LINK_IDLE)
+            vita2d_pgf_draw_text(font, 16, 68,
+                                 RGBA8(0xC4,0xB5,0xFD,0xFF), 0.75f, detail);
+
+        /* messages: compute total height, draw bottom-anchored */
+        const float scale = 0.95f;
+        const int line_h = 26;
+        const int top = 56, bottom = 492;
+        static int msg_lines[MAX_MSGS];
+        int total_h = 0;
+        for (int i = 0; i < nmsgs; i++) {
+            msg_lines[i] = wrap_text(font, scale, msgs[i].text, 620);
+            total_h += msg_lines[i] * line_h + 18;
         }
+        if (waiting_reply) total_h += line_h + 18;
+        int y = bottom - total_h + scroll_px;
+        if (y > top) y = top;
+        for (int i = 0; i < nmsgs; i++) {
+            int nl = wrap_text(font, scale, msgs[i].text, 620);
+            int bh = nl * line_h + 12;
+            int bw = 0;
+            for (int j = 0; j < nl; j++) {
+                int w = vita2d_pgf_text_width(font, scale, wrap_lines[j]);
+                if (w > bw) bw = w;
+            }
+            bw += 24;
+            if (bw > 660) bw = 660;
+            int bx = msgs[i].from_user ? 960 - 16 - bw : 16;
+            if (y + bh > top && y < bottom) {
+                vita2d_draw_rectangle(
+                    (float)bx, (float)y, (float)bw, (float)bh,
+                    msgs[i].from_user ? RGBA8(0x5B,0x3E,0xB8,0xFF)
+                                      : RGBA8(0x26,0x26,0x36,0xFF));
+                for (int j = 0; j < nl; j++) {
+                    int ly = y + 22 + j * line_h;
+                    if (ly > top && ly < bottom + line_h)
+                        vita2d_pgf_draw_text(
+                            font, bx + 12, ly,
+                            RGBA8(0xFF,0xFF,0xFF,0xFF), scale,
+                            wrap_lines[j]);
+                }
+            }
+            y += bh + 6;
+        }
+        if (voice_recording)
+            vita2d_pgf_draw_text(font, 28, y + 22,
+                                 RGBA8(0xF8,0x71,0x71,0xFF), scale,
+                                 "● 錄音中…");
+        if (waiting_reply && y < bottom)
+            vita2d_pgf_draw_text(font, 28, y + 22,
+                                 RGBA8(0xC4,0xB5,0xFD,0xFF), scale,
+                                 "Muse 思考中…");
+        if (nmsgs == 0 && st == MUSE_LINK_IDLE)
+            vita2d_pgf_draw_text(font, 16, 120,
+                                 RGBA8(0xD1,0xD5,0xDB,0xFF), 0.95f,
+                                 "已連線。○ 輸入、△ 今日摘要，或按住 SELECT 說話");
         if (st == MUSE_LINK_UNPAIRED)
-            vita2d_pgf_draw_text(font, 60, 330,
+            vita2d_pgf_draw_text(font, 16, 120,
                                  RGBA8(0xD1,0xD5,0xDB,0xFF), 0.95f,
                                  "not paired: put pairing.json in "
                                  "ux0:/data/muse/");
-        vita2d_pgf_draw_text(font, 60, 505, RGBA8(0x9C,0xA3,0xAF,0xFF),
-                             0.9f, "START to exit");
+
+        /* bottom bar */
+        vita2d_draw_rectangle(0, 500, 960, 44, RGBA8(0x1E, 0x1B, 0x2E, 0xFF));
+        snprintf(line, sizeof(line), "%s",
+                 status_line[0] ? status_line
+                 : waiting_reply ? "等待回覆…"
+                                 : "○輸入 △摘要 □待辦 ×天氣 L股價 R清除 按住SELECT說話");
+        vita2d_pgf_draw_text(font, 16, 530,
+                             RGBA8(0xD1,0xD5,0xDB,0xFF), 0.85f, line);
         vita2d_end_drawing();
+        /* Common-dialog update must run after the GXM scene ends and
+         * before presenting the back buffer. Calling it between
+         * vita2d_start_drawing/end_drawing (00.35) left the IME
+         * frozen with no error. The official IME sample likewise
+         * calls sceCommonDialogUpdate outside its GXM scene, and
+         * working vita2d IME apps use end_drawing -> common-dialog
+         * update -> swap_buffers. Call it every frame, as the
+         * sample does, not only while our ime_open flag is set. */
+        {
+            int urc = vita2d_common_dialog_update();
+            if (ime_open &&
+                (ime_frame == 0 || (ime_frame % 60) == 0 || urc < 0)) {
+                char msg[128];
+                snprintf(msg, sizeof(msg),
+                         "common_dialog_update frame=%lu rc=0x%08X status=%d",
+                         ime_frame, (unsigned int)urc, ime_last_status);
+                ime_log(msg);
+            }
+            if (ime_open) ime_frame++;
+            if (urc < 0 && ime_open)
+                snprintf(status_line, sizeof(status_line),
+                         "dialog update failed (0x%08X)",
+                         (unsigned int)urc);
+        }
         vita2d_swap_buffers();
     }
+    /* Clean exit. The old path freed the font and tore down GXM
+     * (vita2d_fini) while the last swapped frame could still be
+     * rendering and the link worker was still running: GPU driver
+     * crash + core dump, machine left flashing green. Order:
+     * stop+join worker, close any dialog, wait for the GPU to
+     * finish, then free/fini. Net/sysmodules are deliberately not
+     * unloaded; sceKernelExitProcess reclaims them. */
     link_stop = 1;
+    if (thid >= 0) {
+        SceUInt timeout_us = 3000000; /* worker step can block in I/O */
+        sceKernelWaitThreadEnd(thid, NULL, &timeout_us);
+    }
+    if (ime_open) {
+        sceImeDialogAbort();
+        for (int i = 0; i < 100 &&
+             sceImeDialogGetStatus() != SCE_COMMON_DIALOG_STATUS_FINISHED;
+             i++)
+            muse_sleep_ms(10);
+        sceImeDialogTerm();
+        ime_open = 0;
+    }
+    vita2d_wait_rendering_done();
     vita2d_free_pgf(font);
     vita2d_fini();
     sceKernelExitProcess(0);
