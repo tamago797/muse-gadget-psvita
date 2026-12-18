@@ -45,20 +45,39 @@ int64_t muse_now_unix(void) {
 void muse_sleep_ms(int ms) { sceKernelDelayThread((SceUInt)ms * 1000); }
 
 int muse_file_read(const char *path, char **out, size_t *len) {
+    /* Chunked read: do not rely on sceIoLseek(END) reporting a size,
+     * which is not guaranteed for app0:/ files in the VPK. */
     SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
     if (fd < 0) return -1;
-    SceOff size = sceIoLseek(fd, 0, SCE_SEEK_END);
-    sceIoLseek(fd, 0, SCE_SEEK_SET);
-    if (size < 0 || size > 16 * 1024 * 1024) { sceIoClose(fd); return -1; }
-    char *buf = malloc((size_t)size + 1);
+    size_t cap = 65536, size = 0;
+    char *buf = malloc(cap);
     if (!buf) { sceIoClose(fd); return -1; }
-    SceSSize got = sceIoRead(fd, buf, (SceSize)size);
+    for (;;) {
+        if (size + 8192 + 1 > cap) {
+            cap *= 2;
+            char *nb = realloc(buf, cap);
+            if (!nb) { free(buf); sceIoClose(fd); return -1; }
+            buf = nb;
+        }
+        SceSSize got = sceIoRead(fd, buf + size, 8192);
+        if (got < 0) { free(buf); sceIoClose(fd); return -1; }
+        if (got == 0) break;
+        size += (size_t)got;
+        if (size > 16 * 1024 * 1024) { free(buf); sceIoClose(fd); return -1; }
+    }
     sceIoClose(fd);
-    if (got != size) { free(buf); return -1; }
     buf[size] = 0;
     *out = buf;
-    if (len) *len = (size_t)size;
+    if (len) *len = size;
     return 0;
+}
+int muse_file_append(const char *path, const char *data, size_t len) {
+    SceUID fd = sceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND,
+                          0600);
+    if (fd < 0) return -1;
+    SceSSize put = sceIoWrite(fd, data, len);
+    sceIoClose(fd);
+    return put == (SceSSize)len ? 0 : -1;
 }
 int muse_file_exists(const char *path) {
     SceIoStat st;
@@ -108,19 +127,36 @@ void muse_sleep_ms(int ms) {
 int muse_file_read(const char *path, char **out, size_t *len) {
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (size < 0 || size > 16 * 1024 * 1024) { fclose(f); return -1; }
-    char *buf = malloc((size_t)size + 1);
+    size_t cap = 65536, size = 0;
+    char *buf = malloc(cap);
     if (!buf) { fclose(f); return -1; }
-    size_t got = fread(buf, 1, (size_t)size, f);
+    for (;;) {
+        if (size + 8192 + 1 > cap) {
+            cap *= 2;
+            char *nb = realloc(buf, cap);
+            if (!nb) { free(buf); fclose(f); return -1; }
+            buf = nb;
+        }
+        size_t got = fread(buf + size, 1, 8192, f);
+        size += got;
+        if (got < 8192) {
+            if (ferror(f)) { free(buf); fclose(f); return -1; }
+            break;
+        }
+        if (size > 16 * 1024 * 1024) { free(buf); fclose(f); return -1; }
+    }
     fclose(f);
-    if (got != (size_t)size) { free(buf); return -1; }
     buf[size] = 0;
     *out = buf;
-    if (len) *len = (size_t)size;
+    if (len) *len = size;
     return 0;
+}
+int muse_file_append(const char *path, const char *data, size_t len) {
+    FILE *f = fopen(path, "ab");
+    if (!f) return -1;
+    size_t put = fwrite(data, 1, len, f);
+    fclose(f);
+    return put == len ? 0 : -1;
 }
 int muse_file_exists(const char *path) {
     struct stat st;
