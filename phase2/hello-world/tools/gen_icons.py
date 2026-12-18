@@ -39,6 +39,9 @@ def inside(px, py, poly):
 
 
 def write_png(path, w, h, star_r):
+    # LiveArea PNGs under sce_sys/ MUST be 8-bit indexed (color type 3).
+    # 24-bit truecolour (color type 2) makes VitaShell abort the install
+    # at ~99% with error 0x8010113D. Palette: 0=BG, 1=BAR, 2=STAR.
     poly = star_polygon(w / 2, h / 2, star_r)
     bar_h = max(4, h // 60)
     rows = []
@@ -46,12 +49,11 @@ def write_png(path, w, h, star_r):
         row = bytearray()
         for x in range(w):
             if y < bar_h:
-                rgb = BAR
+                row.append(1)
             elif inside(x + 0.5, y + 0.5, poly):
-                rgb = STAR
+                row.append(2)
             else:
-                rgb = BG
-            row += bytes(rgb)
+                row.append(0)
         rows.append(b"\x00" + bytes(row))
     raw = b"".join(rows)
 
@@ -60,7 +62,8 @@ def write_png(path, w, h, star_r):
         return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
 
     png = b"\x89PNG\r\n\x1a\n"
-    png += chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+    png += chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 3, 0, 0, 0))
+    png += chunk(b"PLTE", bytes(BG) + bytes(BAR) + bytes(STAR))
     png += chunk(b"IDAT", zlib.compress(raw, 9))
     png += chunk(b"IEND", b"")
     os.makedirs(os.path.dirname(path), exist_ok=True)
