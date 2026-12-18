@@ -1,0 +1,44 @@
+# Build artifacts
+build/
+build-vita/
+target/
+cmake-build-*/
+*.o
+*.a
+*.elf
+*.velf
+*.self
+*.vpk
+*.sfo
+eboot.bin
+
+# CMake generated files
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+
+# Python helper (if used for pairing/provisioning)
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Secrets & Muse credentials (NEVER commit tokens or keys)
+.env
+*.pem
+*.key
+*token*
+*credentials*
+.sdk_token
+.openai_key
+identity.json
+pairing.json
+state/
+muse-state/
+
+# Editor & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
