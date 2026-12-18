@@ -101,7 +101,7 @@ idle ── link.unpaired 事件 ─► unpaired by Muse
 ```sh
 phase3/vita-client/tests/run.sh
 # 37 passed, 0 failed   (test_proto)
-# 29 passed, 0 failed   (test_link)
+# 32 passed, 0 failed   (test_link)
 ```
 
 `test_link` 以腳本化假 transport 模擬伺服器：pairing/identity
@@ -138,6 +138,36 @@ cmake --build build-vita
    refresh / fetch_vms / connect_ws / noise / register 到
    `idle`；失敗時顯示階段與錯誤碼，不顯示 token。
 4. START 退出。
+
+## 除錯：detail 與 link.log
+
+連線失敗時，畫面 state 下一行的 detail 會直接顯示傳輸層
+錯誤（不再只有 `HTTP 0`），例如：
+
+- `fetch_vms: Wi-Fi not connected (netctl rc=0x0 state=0)`
+  → Vita Wi-Fi 未連上（state 3 才是已連線含 DHCP）。
+- `fetch_vms: DNS failed for api.muse.ai (resolver=0x... gai=-2)`
+  → 原生 resolver 與 getaddrinfo 都解析失敗（DNS/網路問題）。
+- `fetch_vms: connect failed (api.muse.ai:443 errno=...)`
+  → 解析成功但 TCP 連不上（防火牆/路由/伺服器拒絕）。
+- `fetch_vms: CA load failed (app0:/cacert.pem unreadable)`
+  → CA bundle 讀不到或解析失敗（括號內是最後嘗試的路徑與原因）。
+- `fetch_vms: cert verify failed (-0x7780 verify=0x8 ...)`
+  → 憑證驗證失敗；verify bitmask 見 mbedtls x509.h
+  （0x8 = BADCERT_NOT_TRUSTED、0x1 = EXPIRED，先檢查 Vita
+  日期時間是否正確）。
+- `fetch_vms: TLS handshake failed (-0x.... ...)`
+  → TLS 握手失敗，錯誤碼查 mbedtls ssl.h。
+- `WSS: ...` / `token refresh: ...` 同理，分別是 WSS upgrade
+  與 token refresh 的傳輸錯誤。
+
+同時每次 state 變化都會 append 一行到
+`ux0:/data/muse/link.log`（unix 時間、state、detail；含目標
+host 與錯誤字串，**不含** token/Authorization）。實機除錯時
+把畫面 detail 或 link.log 最後幾行貼回即可；log 寫入失敗
+不會影響連線流程。DNS 解析優先用原生
+`sceNetResolverStartNtoa`，getaddrinfo 為 fallback 且逐一
+嘗試所有結果。
 
 ## 已知限制與未解問題
 
