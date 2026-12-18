@@ -23,7 +23,7 @@ struct muse_link {
     char display_name[128];
     char version[64];
     muse_link_state state;
-    char detail[160];
+    char detail[256];
 
     muse_pairing *pairing;
     char *sdk_token;
@@ -78,9 +78,25 @@ static int64_t now_unix(muse_link *l) {
                            : muse_now_unix();
 }
 
+/* Diagnostic log: <state_dir>/link.log, append-only, best-effort.
+ * Contains timestamps, state names, target hosts and transport
+ * error strings only -- never token/authorization material
+ * (detail strings are built without credentials; see muse_link.h). */
+static void link_log(muse_link *l, muse_link_state s, const char *detail) {
+    char path[512], line[512];
+    if (snprintf(path, sizeof(path), "%s/link.log", l->state_dir) >=
+        (int)sizeof(path))
+        return;
+    int n = snprintf(line, sizeof(line), "[%lld] state=%s %s\n",
+                     (long long)now_unix(l), muse_link_state_name(s),
+                     detail ? detail : "");
+    if (n > 0) muse_file_append(path, line, (size_t)n);
+}
+
 static void set_state(muse_link *l, muse_link_state s, const char *detail) {
     l->state = s;
     snprintf(l->detail, sizeof(l->detail), "%s", detail ? detail : "");
+    link_log(l, s, l->detail);
     if (l->cfg.on_state)
         l->cfg.on_state(l->cfg.on_state_ctx, s, l->detail);
 }
@@ -136,16 +152,28 @@ static int enter_backoff(muse_link *l, const char *why, int auth) {
     if (delay < l->backoff_floor_ms) delay = l->backoff_floor_ms;
     l->failures++;
     l->backoff_until_ms = now_ms(l) + (uint64_t)delay;
-    char buf[160];
+    char buf[256];
     snprintf(buf, sizeof(buf), "%s; retry in %ds", why, delay / 1000);
     set_state(l, MUSE_LINK_BACKOFF, buf);
     return delay;
 }
 
 static muse_api_client api_client(muse_link *l) {
-    muse_api_client api = {l->cfg.factory, l->cfg.factory_ctx,
-                           l->cfg.destroy, l->cfg.timeout_ms};
+    muse_api_client api;
+    memset(&api, 0, sizeof(api));
+    api.factory = l->cfg.factory;
+    api.factory_ctx = l->cfg.factory_ctx;
+    api.destroy = l->cfg.destroy;
+    api.timeout_ms = l->cfg.timeout_ms;
     return api;
+}
+
+/* Host part of the allow-listed API root, for detail/log lines. */
+static void api_host(muse_link *l, char *out, size_t cap) {
+    char root[256];
+    muse_pairing_api_root(l->pairing, root, sizeof(root));
+    const char *h = strstr(root, "://");
+    snprintf(out, cap, "%s", h ? h + 3 : root);
 }
 
 /* Load pairing once. Returns 1 when usable pairing is loaded. */
@@ -437,6 +465,10 @@ int muse_link_step(muse_link *l) {
                     now - l->last_refresh_attempt_ms >= TOKEN_RETRY_MS)) {
             l->refresh_attempted = 1;
             l->last_refresh_attempt_ms = now;
+            char host[256], det[256];
+            api_host(l, host, sizeof(host));
+            snprintf(det, sizeof(det), "refreshing token (%s)", host);
+            set_state(l, MUSE_LINK_REFRESH, det);
             muse_api_client api = api_client(l);
             int status = muse_api_refresh(&api, l->pairing, l->state_dir,
                                           l->sdk_token, now_unix(l));
@@ -445,9 +477,25 @@ int muse_link_step(muse_link *l) {
                           "token refresh rejected; re-pair required");
                 return 5000;
             }
-            /* other failures: continue with the old token */
+            if (status != 200) {
+                /* continue with the old token, but leave the reason
+                 * in link.log (fetch_vms will surface it in UI). */
+                snprintf(det, sizeof(det), "token refresh: %s",
+                         status == 0 && api.last_error[0]
+                             ? api.last_error
+                             : "failed");
+                if (status != 0)
+                    snprintf(det, sizeof(det),
+                             "token refresh failed (HTTP %d)", status);
+                link_log(l, MUSE_LINK_REFRESH, det);
+            }
         }
-        set_state(l, MUSE_LINK_FETCH_VMS, "fetching VMs");
+        {
+            char host[256], det[256];
+            api_host(l, host, sizeof(host));
+            snprintf(det, sizeof(det), "fetching VMs (%s)", host);
+            set_state(l, MUSE_LINK_FETCH_VMS, det);
+        }
         return 0;
     }
 
@@ -468,12 +516,25 @@ int muse_link_step(muse_link *l) {
                 return 5000;
             }
             if (rs == 200) return 0; /* retry fetch immediately once */
-            return enter_backoff(l, "token refresh failed", 1);
+            {
+                char why[256];
+                if (rs == 0 && api.last_error[0])
+                    snprintf(why, sizeof(why), "token refresh: %s",
+                             api.last_error);
+                else
+                    snprintf(why, sizeof(why),
+                             "token refresh failed (HTTP %d)", rs);
+                return enter_backoff(l, why, 1);
+            }
         }
         if (count < 0) {
-            char why[96];
-            snprintf(why, sizeof(why), "fetch_vms failed (HTTP %d)",
-                     status);
+            char why[256];
+            if (status == 0 && api.last_error[0])
+                snprintf(why, sizeof(why), "fetch_vms: %s",
+                         api.last_error);
+            else
+                snprintf(why, sizeof(why), "fetch_vms failed (HTTP %d)",
+                         status);
             return enter_backoff(l, why, status == 401);
         }
         l->token_rejected_once = 0;
@@ -492,11 +553,18 @@ int muse_link_step(muse_link *l) {
         /* vm_id is [A-Za-z0-9-] by construction; no escaping needed */
         snprintf(url, sizeof(url), "wss://%s/v1/noise?vm_id=%s",
                  noise_host, l->vms[l->vm_index].vm_id);
+        {
+            char det[256];
+            snprintf(det, sizeof(det), "connecting WSS (%s)", noise_host);
+            set_state(l, MUSE_LINK_CONNECT_WS, det);
+        }
         int status = 0;
+        char ws_err[192] = "";
         l->ws = muse_ws_connect(l->cfg.factory, l->cfg.factory_ctx,
                                 l->cfg.destroy, url,
                                 l->vms[l->vm_index].vm_auth_token,
-                                l->cfg.timeout_ms, &status);
+                                l->cfg.timeout_ms, &status,
+                                ws_err, sizeof(ws_err));
         if (!l->ws) {
             if (status >= 500) {
                 uint64_t now = now_ms(l);
@@ -505,14 +573,23 @@ int muse_link_step(muse_link *l) {
                     l->wake_attempted = 1;
                     l->last_wake_ms = now;
                     muse_api_client api = api_client(l);
-                    muse_api_wake(&api, l->pairing,
-                                  l->vms[l->vm_index].vm_id);
+                    int ws_status = muse_api_wake(
+                        &api, l->pairing, l->vms[l->vm_index].vm_id);
+                    if (ws_status == 0 && api.last_error[0]) {
+                        char det[256];
+                        snprintf(det, sizeof(det), "wake: %s",
+                                 api.last_error);
+                        link_log(l, MUSE_LINK_CONNECT_WS, det);
+                    }
                 }
                 return enter_backoff(l, "VM unreachable; wake sent", 0);
             }
-            char why[96];
-            snprintf(why, sizeof(why), "WSS upgrade failed (HTTP %d)",
-                     status);
+            char why[256];
+            if (status == 0 && ws_err[0])
+                snprintf(why, sizeof(why), "WSS: %s", ws_err);
+            else
+                snprintf(why, sizeof(why), "WSS upgrade failed (HTTP %d)",
+                         status);
             return enter_backoff(l, why, status == 401 || status == 403);
         }
         set_state(l, MUSE_LINK_NOISE, "Noise handshake");
