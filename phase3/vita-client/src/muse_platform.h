@@ -28,6 +28,8 @@ int muse_file_read(const char *path, char **out, size_t *len);
 int muse_file_exists(const char *path);
 /* Write via <path>.tmp then rename over path. */
 int muse_file_write_atomic(const char *path, const char *data, size_t len);
+/* Append to file (creating it). Best-effort diagnostic log sink. */
+int muse_file_append(const char *path, const char *data, size_t len);
 int muse_ensure_dir(const char *path);
 
 #ifdef __cplusplus
