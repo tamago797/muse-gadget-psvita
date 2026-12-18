@@ -2,7 +2,7 @@
 
 > 將 **PlayStation Vita (PS Vita)** 打造成支援 **Meta Muse AI / Muse Gadgets** 生態系的原生自製裝置（Homebrew Client），並透過 **GitHub** 進行版本管理、自動化編譯（`.vpk`）與 Release 部署的專案藍圖與實作指南。
 
-> **狀態：Phase 2 完成（2026-12-18）。** `phase2/hello-world`（Title ID `MUSEV0001`）已在 PCH-2000 / 3.65 Ensō 實機安裝驗證通過，CI 自動編譯正常；下一步 Phase 3 協議 client。
+> **狀態：Phase 3 Spike 完成（2026-12-18）。** Phase 2 hello-world 已實機驗證；`phase3/` 有 PC 協議 Spike（Noise XX/framing/envelope 對照官方 test vectors 驗證通過）與語言建議（C）；下一步 Vita 端協議實作。
 > Repository：https://github.com/tamago797/muse-gadget-psvita
 
 ---
