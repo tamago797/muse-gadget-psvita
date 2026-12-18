@@ -18,6 +18,9 @@ typedef struct {
     void *factory_ctx;
     muse_transport_destroy destroy;
     int timeout_ms;
+    /* Last transport failure detail (status 0), for UI/log.
+     * Never contains token material. */
+    char last_error[192];
 } muse_api_client;
 
 typedef struct {
