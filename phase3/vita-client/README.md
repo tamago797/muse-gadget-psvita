@@ -177,3 +177,5 @@ cmake --build build-vita
    `ux0:/data/muse/`，Pi 端 client 停用（同一身分只能一台
    在線），實機驗證狀態機走到 idle。
 2. 里程碑 3：chat NDJSON 串流 + 最小聊天 UI（IME 輸入）。
+
+> Note (2026-12-18): `cacert.pem` and `third_party/jansson/src/dtoa.c` exceed the Contents-API push size used while the Pi is offline; they are present in the local tree/VPK and will be pushed from the Pi on 2026-12-21. Until then a fresh clone cannot build vita-client.
