@@ -153,7 +153,7 @@ static int link_thread(SceSize args, void *argp) {
     return 0;
 }
 
-static char net_mem[1024 * 1024];
+static char net_mem[1024 * 1024] __attribute__((aligned(16)));
 
 int main(int argc, char *argv[]) {
     (void)argc; (void)argv;
@@ -161,8 +161,10 @@ int main(int argc, char *argv[]) {
 
     sceSysmoduleLoadModule(SCE_SYSMODULE_NET);
     SceNetInitParam net_param = {net_mem, sizeof(net_mem), 0};
-    sceNetInit(&net_param);
-    sceNetCtlInit();
+    int net_rc = sceNetInit(&net_param);
+    int netctl_rc = sceNetCtlInit();
+    (void)net_rc; (void)netctl_rc; /* failures surface via detail/log:
+                                      Wi-Fi not connected (netctl ...) */
     muse_ensure_dir("ux0:/data");
     muse_ensure_dir("ux0:/data/muse");
 
@@ -172,7 +174,7 @@ int main(int argc, char *argv[]) {
     cfg.factory = tls_factory;
     cfg.destroy = tls_destroy;
     cfg.display_name = "PS Vita";
-    cfg.version = "0.2.0";
+    cfg.version = "0.2.1";
     cfg.timeout_ms = 15000;
     g_link = muse_link_create(&cfg);
     SceUID thid = sceKernelCreateThread("muse_link", link_thread,
@@ -209,7 +211,7 @@ int main(int argc, char *argv[]) {
                              1.2f, line);
         if (g_link && muse_link_detail(g_link)[0])
             vita2d_pgf_draw_text(font, 60, 220,
-                                 RGBA8(0xC4,0xB5,0xFD,0xFF), 0.95f,
+                                 RGBA8(0xC4,0xB5,0xFD,0xFF), 0.8f,
                                  muse_link_detail(g_link));
         if (g_link && muse_link_node_id(g_link)[0]) {
             snprintf(line, sizeof(line), "node: %s",
