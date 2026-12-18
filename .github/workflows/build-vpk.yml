@@ -1,0 +1,66 @@
+name: Build PS Vita VPK
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-vpk:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    container:
+      # TODO: pin to a digest after the first successful build for reproducibility.
+      image: vitasdk/vitasdk:latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # Phase 2 hello-world is the current buildable target.
+      # When the real app lands, point this at its directory instead.
+      - name: Install VitaSDK packages
+        # Package name is libvita2d (not vita2d). Add curl-mbedtls/mbedtls
+        # here when Phase 3 starts linking them.
+        run: yes | vdpm install libvita2d
+
+      - name: Configure with CMake (VitaSDK)
+        run: |
+          cmake -S phase2/hello-world -B build-vita \
+            -DCMAKE_TOOLCHAIN_FILE="$VITASDK/share/vita.toolchain.cmake" \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build VPK
+        run: cmake --build build-vita --parallel
+
+      - name: Upload VPK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: muse-gadget-vita-vpk
+          path: build-vita/*.vpk
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-vpk
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download VPK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: muse-gadget-vita-vpk
+          path: build-vita
+
+      - name: Create GitHub Release on Tag
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build-vita/*.vpk
+          generate_release_notes: true
