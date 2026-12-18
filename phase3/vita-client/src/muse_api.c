@@ -67,7 +67,11 @@ int muse_api_refresh(muse_api_client *api, muse_pairing *pairing,
                                "POST", url, headers, 3, body,
                                api->timeout_ms, &resp);
     free(body);
-    if (rc != 0) return 0;
+    if (rc != 0) {
+        snprintf(api->last_error, sizeof(api->last_error), "%s",
+                 resp.error[0] ? resp.error : "transport failed");
+        return 0;
+    }
     int status = resp.status;
     if (status == 200 && resp.body) {
         json_error_t err;
@@ -118,7 +122,11 @@ int muse_api_fetch_vms(muse_api_client *api, muse_pairing *pairing,
     int rc = muse_http_request(api->factory, api->factory_ctx, api->destroy,
                                "GET", url, headers, 3, NULL,
                                api->timeout_ms, &resp);
-    if (rc != 0) return -1;
+    if (rc != 0) {
+        snprintf(api->last_error, sizeof(api->last_error), "%s",
+                 resp.error[0] ? resp.error : "transport failed");
+        return -1;
+    }
     if (http_status_out) *http_status_out = resp.status;
     if (resp.status != 200 || !resp.body) {
         muse_http_response_free(&resp);
@@ -199,7 +207,11 @@ int muse_api_wake(muse_api_client *api, muse_pairing *pairing,
                                "POST", url, headers, 4, body,
                                api->timeout_ms, &resp);
     free(body);
-    if (rc != 0) return 0;
+    if (rc != 0) {
+        snprintf(api->last_error, sizeof(api->last_error), "%s",
+                 resp.error[0] ? resp.error : "transport failed");
+        return 0;
+    }
     int status = resp.status;
     muse_http_response_free(&resp);
     return status;
