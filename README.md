@@ -2,7 +2,7 @@
 
 > 將 **PlayStation Vita (PS Vita)** 打造成支援 **Meta Muse AI / Muse Gadgets** 生態系的原生自製裝置（Homebrew Client），並透過 **GitHub** 進行版本管理、自動化編譯（`.vpk`）與 Release 部署的專案藍圖與實作指南。
 
-> **狀態：Phase 2 進行中（2026-12-18）。** `phase2/hello-world` 已用 VitaSDK 編譯出 `.vpk`（Title ID `MUSEV0001`），待實機安裝驗證；Muse 協議 client 尚未實作（Phase 3）。
+> **狀態：Phase 2 完成（2026-12-18）。** `phase2/hello-world`（Title ID `MUSEV0001`）已在 PCH-2000 / 3.65 Ensō 實機安裝驗證通過，CI 自動編譯正常；下一步 Phase 3 協議 client。
 > Repository：https://github.com/tamago797/muse-gadget-psvita
 
 ---
@@ -247,7 +247,7 @@ sequenceDiagram
     export PATH="$VITASDK/bin:$PATH"
     ```
 - [x] 編譯 hello-world 確認可順利產出 `.vpk`（`phase2/hello-world`，見 `phase2/README.md`）
-- [ ] 實機安裝 hello-world `.vpk` 並驗證啟動/按鍵/退出
+- [x] 實機安裝 hello-world `.vpk` 並驗證啟動/按鍵/退出（2026-12-18，PCH-2000）
 
 ### Phase 3：實作 Muse Gadget Client
 - [ ] 建立根目錄 `CMakeLists.txt`（呼叫 `vita_create_self` 與 `vita_create_vpk`）與 `src/` 程式碼
