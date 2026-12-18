@@ -128,14 +128,22 @@ static int do_request_once(muse_transport_factory factory, void *fctx,
     int use_tls, port;
     char host[256], path[1024];
     if (muse_url_parse(url, &use_tls, host, sizeof(host), &port,
-                       path, sizeof(path)) != 0)
+                       path, sizeof(path)) != 0) {
+        snprintf(out->error, sizeof(out->error), "bad URL");
         return MUSE_TPORT_ERR;
+    }
     muse_transport *t = factory(fctx);
-    if (!t) return MUSE_TPORT_ERR;
+    if (!t) {
+        snprintf(out->error, sizeof(out->error), "no transport");
+        return MUSE_TPORT_ERR;
+    }
     int rc = MUSE_TPORT_ERR;
-    char err[128] = "";
-    if (t->connect(t, host, port, use_tls, timeout_ms, err, sizeof(err)) != 0)
+    char err[160] = "";
+    if (t->connect(t, host, port, use_tls, timeout_ms, err, sizeof(err)) != 0) {
+        snprintf(out->error, sizeof(out->error), "%s",
+                 err[0] ? err : "connect failed");
         goto done;
+    }
 
     {
         /* Build request head. */
@@ -162,21 +170,36 @@ static int do_request_once(muse_transport_factory factory, void *fctx,
         int wrc = muse_transport_write_all(t, (uint8_t *)req, (size_t)n,
                                            timeout_ms);
         free(req);
-        if (wrc != 0) goto done;
+        if (wrc != 0) {
+            snprintf(out->error, sizeof(out->error),
+                     "send failed (%s)", host);
+            goto done;
+        }
     }
 
     {
         reader r = {t, {0}, 0, 0, 0};
         char line[2048];
-        if (reader_line(&r, line, sizeof(line), timeout_ms) < 0) goto done;
+        if (reader_line(&r, line, sizeof(line), timeout_ms) < 0) {
+            snprintf(out->error, sizeof(out->error),
+                     "no HTTP response (%s)", host);
+            goto done;
+        }
         int status = 0;
-        if (sscanf(line, "HTTP/%*d.%*d %d", &status) != 1) goto done;
+        if (sscanf(line, "HTTP/%*d.%*d %d", &status) != 1) {
+            snprintf(out->error, sizeof(out->error),
+                     "bad HTTP response (%s)", host);
+            goto done;
+        }
         out->status = status;
         long content_length = -1;
         int chunked = 0;
         for (;;) {
-            if (reader_line(&r, line, sizeof(line), timeout_ms) < 0)
+            if (reader_line(&r, line, sizeof(line), timeout_ms) < 0) {
+                snprintf(out->error, sizeof(out->error),
+                         "response headers failed (%s)", host);
                 goto done;
+            }
             if (line[0] == 0) break;
             char *colon = strchr(line, ':');
             if (!colon) continue;
@@ -258,7 +281,13 @@ static int do_request_once(muse_transport_factory factory, void *fctx,
                 r.start = r.end;
             }
         }
-        if (!ok) { free(buf); goto done; }
+        if (!ok) {
+            free(buf);
+            if (!out->error[0])
+                snprintf(out->error, sizeof(out->error),
+                         "response body failed (%s)", host);
+            goto done;
+        }
         buf[len] = 0;
         out->body = buf;
         out->body_len = len;
