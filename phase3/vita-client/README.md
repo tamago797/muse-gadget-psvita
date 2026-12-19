@@ -1,10 +1,11 @@
-# Muse Gadget for PS Vita — vita-client（00.55）
+# Muse Gadget for PS Vita — vita-client（00.56）
 
-狀態：**00.55**（00.54 全功能實機驗證；00.55 待授權通知待實機確認）（2026-12-19，PCH-2000 / 3.65
+狀態：**00.56**（00.54 全功能實機驗證；00.55 待授權通知、00.56 GPU crash 防禦待實機確認）（2026-12-19，PCH-2000 / 3.65
 Ensō，Title ID `MUSEV0002`）。原生 C client：token refresh →
 fetch_vms → WSS → Noise XX → link.register → 聊天串流（文字 +
 語音 + TTS），PSP 版風格 UI，官方 SDK avatar mood clips，
 設定選單（avatar 樣式/濾鏡/大小/語音/主題/待授權通知）。
+00.56 GPU crash 防禦：回覆文字進 UI 前先 sanitize（移除 emoji/符號/無效 UTF-8、截斷不切字元）、回覆換行改快取（不再每幀逐字量寬）、TTS/beep 音訊 port 序列化、MP3 大小/格式上限與 thread stack 加大，log 補 render/tts breadcrumb。
 00.55 新增待授權通知（approvals.snapshot 橫幅 + 提示音，
 idle 也能收到；授權仍需手機 app）。Host 測試 37 + 47 項全過。
 使用者操作手冊見 repo 根目錄 README「使用手冊（00.55）」；本檔是 vita-client 的架構、建置與
@@ -425,3 +426,15 @@ cmake --build build-vita
 的 README；配對產生的 `identity.json` + `pairing.json`
 （+ `sdk_token`）放到 Vita 的 `ux0:/data/muse/` 後開 app
 即可連線。憑證是個人的，絕不可 commit 或附在 Release。
+
+## 00.58 GPU crash hardening (delta streaming)
+
+Real-device crash mid-stream at reply len ~161. Root-cause
+candidates fixed: wrap measured the whole growing line per
+character (O(n^2) PGF glyph lookups) and re-ran on every delta
+with a file-append log each time; background drew ~200 primitives
+per frame from the default vita2d temp pool. Fixes: per-codepoint
+width cache, rewrap throttled to ~5 Hz while streaming, no
+per-delta file I/O, fewer background draws, 4 MB vita2d pool,
+texture guards, and a 1 Hz `ux0:/data/muse/frame_phase.txt`
+breadcrumb (overwrite) for post-crash localization.
