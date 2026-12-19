@@ -1,11 +1,34 @@
-# Phase 3：Vita 端 Muse Gadget client
+# Muse Gadget for PS Vita — vita-client（00.54）
 
-狀態：里程碑 2 完成（2026-12-18）。里程碑 1 的 C 協議核心
-（self-test 實機 8/8 PASS）之上，新增網路棧與連線狀態機：
-refresh → fetch_vms →（wake）→ WSS → Noise XX → link.register →
-idle。Host mock 測試 37 + 29 項全過；新 VPK（Title ID
-`MUSEV0002`，版本 00.21）已編出待實機驗證。本里程碑**未連真實
-Muse 伺服器、未用真實憑證**，所有連線行為以假 transport 驗證。
+狀態：**00.54 全功能實機驗證**（2026-12-19，PCH-2000 / 3.65
+Ensō，Title ID `MUSEV0002`）。原生 C client：token refresh →
+fetch_vms → WSS → Noise XX → link.register → 聊天串流（文字 +
+語音 + TTS），PSP 版風格 UI，官方 SDK avatar mood clips，
+設定選單（avatar 樣式/濾鏡/大小/語音/主題）。Host 測試
+37 + 45 項全過。使用者操作手冊見 repo 根目錄 README
+「使用手冊（00.54）」；本檔是 vita-client 的架構、建置與
+開發筆記。
+
+## 使用手冊摘要（00.54）
+
+- **安裝**：VitaShell（USB/FTP）傳 `muse_gadget_phase3.vpk`
+  到 Vita 後安裝；新版覆蓋安裝，配對檔與設定不受影響。
+- **配對**：Vita 無 BLE，先用 `tools/windows-pairing/` 在
+  Windows PC 與 Muse app 配對，再把 `identity.json` +
+  `pairing.json` + `sdk_token` 放到 `ux0:/data/muse/`。
+  這三個憑證檔**不可刪**；`link.log`、`voice.wav` 可刪。
+- **按鍵**：△ 今日摘要、SELECT 短按待辦、SELECT 長按設定、
+  × 天氣、L 股價（0050 優先）、□ 清除、按住 R 說話放開
+  送出、○ IME 輸入、↑↓ 捲動、START 退出；觸控點底部開
+  IME、點右上角開設定、拖曳捲動。
+- **設定選單**：avatar 樣式（官方像素 / 毛絨大頭照 /
+  自訂圖片 `ux0:/data/muse/avatar.png` / 無角色）、像素濾鏡
+  （銳利/平滑）、角色大小、語音回覆開關、淺深主題；存
+  `ux0:/data/muse/settings.json`。
+- **別人 build**：clone 本 repo + 官方 SDK，
+  `MUSE_GADGET_SDK=...` 建置自動產 avatar sheets；無 SDK
+  也能 build 並 fallback。官方 avatar 不可入 repo/Release
+  （授權見文末）。
 
 ## 架構與模組
 
@@ -25,11 +48,15 @@ src/
 └── main.c              self-test + 狀態畫面（狀態機跑 worker thread）
 tests/
 ├── test_proto.c        協議核心 host 測試（37 項，里程碑 1）
-├── test_link.c         假伺服器 mock 測試（29 項，里程碑 2）
+├── test_link.c         假伺服器 mock 測試（45 項：連線/聊天/語音）
 └── run.sh              兩套一起跑
 third_party/jansson/    vendored jansson 2.15.1（MIT，含 LICENSE）
+third_party/minimp3/    minimp3（CC0，TTS MP3 解碼）
 cacert.pem              Mozilla CA bundle（打包進 VPK，見下）
 tools/gen_icons.py      LiveArea 圖示（8-bit indexed PNG）
+tools/gen_assets.py     毛絨角色/ICON 產圖（assets/hatch.jpg → avatar.png）
+tools/gen_avatar.py     官方 avatar mood clips 產圖（需自己的 SDK）
+assets/hatch.jpg        毛絨大頭照原圖（binary，尚待 Pi 補推）
 ```
 
 分層原則：協議核心與狀態機不碰 socket/檔案系統 API，傳輸與
@@ -101,7 +128,7 @@ idle ── link.unpaired 事件 ─► unpaired by Muse
 ```sh
 phase3/vita-client/tests/run.sh
 # 37 passed, 0 failed   (test_proto)
-# 32 passed, 0 failed   (test_link)
+# 45 passed, 0 failed   (test_link)
 ```
 
 `test_link` 以腳本化假 transport 模擬伺服器：pairing/identity
@@ -119,6 +146,8 @@ link.unpaired 事件。
 export VITASDK="$HOME/vitasdk"
 export PATH="$VITASDK/bin:$PATH"
 yes | vdpm install mbedtls   # libvita2d 已裝；jansson 已 vendored
+# 官方 avatar clips（選用）：export MUSE_GADGET_SDK=/path/to/muse-gadget-sdk
+# 產圖需要 Pillow；無 SDK 時自動 fallback，不擋 build
 cmake -S phase3/vita-client -B build-vita
 cmake --build build-vita
 # 產物：build-vita/muse_gadget.vpk
@@ -129,15 +158,13 @@ cmake --build build-vita
 
 ## 驗收（實機）
 
-1. 傳 `muse_gadget_phase3.vpk` 到 `ux0:/` 安裝（同 Title ID
-   `MUSEV0002`，覆蓋里程碑 1 版本）。
-2. 無配對檔時啟動：畫面應顯示 `self-test: 8/8 passed`、
-   `state: unpaired` 與提示把 pairing.json 放到
-   `ux0:/data/muse/`；此狀態不應有任何網路連線嘗試。
-3. （配對移轉後）放好 pairing.json 再啟動：狀態應依序經過
-   refresh / fetch_vms / connect_ws / noise / register 到
-   `idle`；失敗時顯示階段與錯誤碼，不顯示 token。
-4. START 退出。
+1. 傳 VPK 到 `ux0:/` 用 VitaShell 安裝（覆蓋舊版即可）。
+2. 無配對檔時啟動：停在 `unpaired`、不碰網路；放好
+   `identity.json` + `pairing.json` + `sdk_token` 到
+   `ux0:/data/muse/` 後自動連到 `connected`。
+3. △ 快捷、○ IME 輸入、按住 R 說話，確認回覆串流與
+   TTS 播放；長按 SELECT 開設定切換 avatar/主題。
+4. START 乾淨退出。
 
 ## 除錯：detail 與 link.log
 
@@ -171,20 +198,18 @@ host 與錯誤字串，**不含** token/Authorization）。實機除錯時
 
 ## 已知限制與未解問題
 
-- **未連真實伺服器驗證**：refresh/fetch_vms/wake/WSS/register
-  的欄位與流程依 `../README.md` 協議地圖與官方 SDK Linux
-  client 對照實作，假伺服器測試通過，但真實回應格式
-  （尤其 chat NDJSON）尚未實測。
+- 真實連線、聊天串流、語音/TTS 已實機驗證（00.40 起）；
+  協議欄位依官方 SDK Linux client 對照實作。
 - `link.register` 的 `platform` 沿用 `"linux"`（`muse_proto.c`
   寫死）：Vita 應填什麼未明載，真實連線時需實測；
   `model_id` 為 `muse-gadget-vita`、`display_name` 為
   `PS Vita`，同屬推斷。
-- 空 `commands_v2` 是否可註冊/聊天未明載，待實測。
+- 空 `commands_v2` 註冊與聊天已實機驗證可用。
 - per-VM bearer 有效期、`vm_ws_url` 與 `noise_host` 的確切
   關係未明載；本實作依 Linux client 用 `noise_host` +
   `vm_id` 組 WSS URL，bearer 失效靠 401 重新 fetch。
-- SDK token（`ux0:/data/muse/sdk_token`）為可選，存在時
-  refresh 會帶上；是否必要未明載。
+- SDK token（`ux0:/data/muse/sdk_token`）refresh 時需要，
+  與 identity/pairing 一起放 `ux0:/data/muse/`，不可刪。
 - 憑證在 `ux0:` 為明文，其他 homebrew 可讀（公開發行前需
   揭露；VPK 絕不內含任何人的 token）。
 - Vita 時鐘正確性影響 TLS 驗證與 token 年齡判斷；
@@ -197,16 +222,14 @@ host 與錯誤字串，**不含** token/Authorization）。實機除錯時
   128 KiB；多 chunk 假設依序到達、同時只重組一則。
 - suspend/resume 後的連線恢復未實測（預期 socket 錯誤 →
   backoff 重連）。
-- UI 與 worker thread 共享 detail 字串未加鎖（顯示用途，
-  最壞情況一幀亂碼）。
+- UI/worker 交換已走 mutex 佇列（00.30 起）。
 
 ## 下一步
 
-1. 配對移轉：Pi/Linux 官方 client 配對後，把 identity.json +
-   pairing.json（+ 選用 sdk_token）傳到 Vita
-   `ux0:/data/muse/`，Pi 端 client 停用（同一身分只能一台
-   在線），實機驗證狀態機走到 idle。
-2. 里程碑 3：chat NDJSON 串流 + 最小聊天 UI（IME 輸入）。
+- Pi 補推 cacert.pem / dtoa.c / hatch.jpg / workflow 更新，
+  之後 fresh clone 可直接 build、CI 產雙 app artifact。
+- GitHub Release（手動建立，附不含官方 avatar sheets 的
+  VPK 或說明自產方式）。
 
 > Note (2026-12-18): `cacert.pem` and `third_party/jansson/src/dtoa.c` exceed the Contents-API push size used while the Pi is offline; they are present in the local tree/VPK and will be pushed from the Pi on 2026-12-21. Until then a fresh clone cannot build vita-client.
 
@@ -297,3 +320,92 @@ flood-fill 去背成透明 RGBA `avatar.png`（打包為
 比照 PSP 版 Hold R to talk：**按住 R 語音**（放開送出）、
 **□ 清除對話**、待辦提醒移到 **SELECT 短按**。其他不變：
 △ 今日摘要、× 天氣、L 股價（0050 優先）、○ IME、START 退出。
+
+## 角色動畫加強（00.52）
+
+程序動畫（libvita2d texture transform，不需新圖）：進場彈跳 +
+揮手感 tilt、idle 呼吸/漂移/搖擺/偶爾小跳（squash & stretch
+落地壓扁）/眨眼擠壓、聆聽隨音量律動 + 波形條彈跳物理、思考
+搖頭 + 思考泡泡、說話節奏 bob + 光球輝光（藍紫↔粉紫）+ 環繞
+星芒、星芒漂移閃爍 + 偶爾大閃光、上升泡泡、地面影子、模式
+切換彈簧 overshoot。眨眼用快速 scale_y 擠壓模擬（真眼皮需要
+分開的眼部圖層）。
+
+## 官方 avatar（00.53）
+
+角色改用 Muse Gadget SDK 自帶的官方 avatar（手捧發光球那隻），
+取代 00.50–00.52 的大頭照程序動畫。SDK 的 renderer
+（`esp32/avatar/muse_pixel.c`，64×64 程序像素繪製）每種 mood 一段
+clip：boot / idle / listening（藍）/ thinking（粉紫）/ speaking
+（綠）/ happy / error / off，25 fps。`tools/gen_avatar.py` 在建置
+時編譯 renderer 產出 PNG sprite sheet 打包進 VPK
+（`app0:/avatar/<mood>.png`），main.c 依狀態播放。
+
+**授權**：avatar 是 Meta 的角色，SDK 的 Apache licence 不涵蓋。
+產出的 clip 只能從自己的 SDK copy 產生、自己裝置使用，
+**不可放進 repo 或 Release**（已 gitignore）。建置需要 SDK：
+`MUSE_GADGET_SDK=/path/to/muse-gadget-sdk`（預設
+`~/workspace/twatch-muse-gadget/muse-gadget-sdk`），或手動跑
+`python3 tools/gen_avatar.py <sdk> <out-dir>`。比照
+wobsoriano/muse-gadget-psp 的做法。LiveArea ICON 仍用大頭照。
+
+## 設定選單（00.54）
+
+長按 **SELECT**（短按仍是待辦提醒）或點右上角齒輪開啟設定，
+↑↓ 選擇、○ 切換、× 關閉（也可點選單列切換、點選單外關閉）。
+設定存 `ux0:/data/muse/settings.json`，下次啟動自動載入：
+
+| 項目 | 選項 |
+|---|---|
+| Avatar 樣式 | 官方像素（mood clips）/ 毛絨大頭照 / 自訂圖片 / 無角色（純文字） |
+| 像素濾鏡 | 銳利像素（point）/ 平滑（linear） |
+| 角色大小 | 大 / 中 / 小 |
+| 語音回覆 | 開 / 關（關閉時不播放 TTS，文字照常） |
+| 主題 | 淺色 / 深色 |
+
+官方只有一種像素角色樣式（mood clips 換表情/顏色，不是換
+角色）；SDK 的 avatar 工具是把任意圖片轉成像素 pack。VPK 內
+可並存多種樣式直接切換（個人使用）：官方像素 sheets、毛絨
+大頭照都打包在同一 VPK。自訂圖片由使用者自己放一張 PNG 到
+`ux0:/data/muse/avatar.png`（建議去背透明、直式），選
+「自訂圖片」即顯示，不需重編 VPK。所選樣式的圖檔若不存在
+（例如沒用 SDK 建置、沒有像素 clips，或還沒放自訂圖），app
+會自動 fallback 到可用的樣式，不會 crash。官方 sheets 仍不
+可入 repo/Release（授權見下）。
+
+## 別人如何用（從 GitHub 建自己的版本）
+
+官方 avatar 是 Meta 的角色，SDK 的 Apache licence 不涵蓋，
+所以產出的 clip **不能放進本 repo 或 Release**；每個人從
+自己的 SDK copy 在本機產生、自己裝置使用（比照
+wobsoriano/muse-gadget-psp）。流程：
+
+```sh
+# 1. clone 本 repo
+git clone https://github.com/tamago797/muse-gadget-psvita
+cd muse-gadget-psvita
+
+# 2. clone 官方 SDK（只用來產生 avatar clips，不入 repo）
+git clone https://github.com/facebookincubator/muse-gadget-sdk \
+    ~/muse-gadget-sdk
+
+# 3. 建置（需要 VitaSDK + Pillow；gen_avatar 會自動產 sheets）
+export VITASDK="$HOME/vitasdk"
+export PATH="$VITASDK/bin:$PATH"
+export MUSE_GADGET_SDK="$HOME/muse-gadget-sdk"
+cmake -S phase3/vita-client -B build-vita
+cmake --build build-vita
+# 產物：build-vita/muse_gadget.vpk
+```
+
+沒有 SDK 也能 build：不設 `MUSE_GADGET_SDK`（或路徑不存在）
+時 CMake 只警告、不產像素 clips，VPK 照常產出，app 執行時
+自動 fallback 毛絨大頭照或無角色。毛絨大頭照原圖
+`assets/hatch.jpg` 若不在 repo 內，建置會改用 stdlib 產生的
+星芒 icon、略過毛絨 texture，同樣不擋 build。
+
+配對（Vita 無 BLE，需先在有 BLE 的裝置配對再移轉憑證）：
+見 repo 內 `tools/windows-pairing/`（Windows 11 BLE 配對工具）
+的 README；配對產生的 `identity.json` + `pairing.json`
+（+ `sdk_token`）放到 Vita 的 `ux0:/data/muse/` 後開 app
+即可連線。憑證是個人的，絕不可 commit 或附在 Release。

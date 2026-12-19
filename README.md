@@ -2,15 +2,124 @@
 
 > 將 **PlayStation Vita (PS Vita)** 打造成支援 **Meta Muse AI / Muse Gadgets** 生態系的原生自製裝置（Homebrew Client），並透過 **GitHub** 進行版本管理、自動化編譯（`.vpk`）與 Release 部署的專案藍圖與實作指南。
 
-> **狀態：Phase 4 完成，00.51 全功能實機驗證（2026-12-19，PCH-2000 / 3.65 Ensō）。** Vita 原生 C client（`phase3/vita-client/`）已實機打通 token refresh → fetch_vms → WSS → Noise XX → link.register → 聊天串流。00.50 起 UI 改版為 PSP 版風格：淺藍白漸層、大尺寸 Muse 角色、星芒閃爍、聆聽波形、LiveArea ICON 用 Muse 大頭照。功能：Vita IME 中文輸入、快捷鍵（△ 今日摘要 / SELECT 待辦提醒 / × 天氣 / L 股價（0050 優先）/ □ 清除對話 / ○ IME）、按住 R push-to-talk 語音輸入（比照 PSP 版 Hold R to talk）、回覆 TTS 語音播放（全走 Muse 原生語音通道，無第三方 STT/TTS、無需自備 key）、START 乾淨退出。配對用 `tools/windows-pairing/`（Windows 11 BLE 配對工具）在 PC 上配對後把 `identity.json` + `pairing.json` + `sdk_token` 放到 Vita `ux0:/data/muse/`（Vita 無 BLE，無法直接與 Muse app 配對；憑證明文存放於記憶卡，請自行保管）。
+> **狀態：00.54 全功能實機驗證（2026-12-19，PCH-2000 / 3.65 Ensō）。** Vita 原生 C client（`phase3/vita-client/`）已實機打通 token refresh → fetch_vms → WSS → Noise XX → link.register → 聊天串流。UI 為 PSP 版風格：淺藍白漸層（可切深色）、大尺寸 Muse 角色、星芒閃爍、聆聽波形、LiveArea ICON 用 Muse 大頭照。功能：Vita IME 中文輸入、快捷鍵（△ 今日摘要 / SELECT 短按待辦提醒 / SELECT 長按設定 / × 天氣 / L 股價（0050 優先）/ □ 清除對話 / ○ IME）、按住 R push-to-talk 語音輸入（比照 PSP 版 Hold R to talk）、回覆 TTS 語音播放（全走 Muse 原生語音通道，無第三方 STT/TTS、無需自備 key）、START 乾淨退出。00.53 起角色可用官方 SDK avatar（手捧發光球，mood clips：boot/idle/聆聽藍/思考粉紫/說話綠）；00.54 設定選單可切 avatar 樣式（官方像素 / 毛絨大頭照 / 自訂圖片 / 無角色）、像素濾鏡、角色大小、語音開關與淺深主題。配對用 `tools/windows-pairing/`（Windows 11 BLE 配對工具）在 PC 上配對後把 `identity.json` + `pairing.json` + `sdk_token` 放到 Vita `ux0:/data/muse/`（Vita 無 BLE，無法直接與 Muse app 配對；憑證明文存放於記憶卡，請自行保管）。完整操作見下方[使用手冊（00.54）](#使用手冊0054)。
 >
-> **已知限制**：`phase3/vita-client/cacert.pem`（CA bundle）與 `phase3/vita-client/third_party/jansson/src/dtoa.c` 兩個大檔、`phase3/vita-client/assets/hatch.jpg`（角色/ICON 產圖原圖，`tools/gen_assets.py` 需要）、以及 `.github/workflows/` 更新尚待從 Raspberry Pi 補推；在補推前 fresh clone 暫時無法直接 build vita-client（需自行補上這兩個檔案，來源見 `phase3/vita-client/README.md`）。
+> **已知限制**：`phase3/vita-client/cacert.pem`（CA bundle）、`phase3/vita-client/third_party/jansson/src/dtoa.c`、`phase3/vita-client/assets/hatch.jpg`（毛絨角色/ICON 產圖原圖，`tools/gen_assets.py` 需要）三個大檔、以及 `.github/workflows/` 更新尚待從 Raspberry Pi 補推；在補推前 fresh clone 暫時無法直接 build vita-client（需自行補上 cacert/dtoa，來源見 `phase3/vita-client/README.md`；缺 hatch.jpg 時建置自動改用星芒 icon 並略過毛絨 texture，不擋 build）。官方 avatar clip 是 Meta 的角色、SDK licence 不涵蓋，不可入 repo/Release，每個人從自己的 SDK copy 產生（見使用手冊「別人如何 build」）。
 > Repository：https://github.com/tamago797/muse-gadget-psvita
+
+---
+
+## 使用手冊（00.54）
+
+### 功能總覽
+
+- **聊天**：文字訊息（Vita IME 中文/英文輸入）與語音訊息（按住 R 說話）送到你的 Muse，回覆串流顯示，最近一問一答呈現在角色旁；回覆可 TTS 語音播放。
+- **快捷鍵**：一鍵送出常用問題（今日摘要、待辦、天氣、股價）。
+- **角色**：官方像素 avatar mood 動畫（boot/idle/聆聽/思考/說話）、毛絨大頭照、自訂圖片或無角色，設定選單即時切換。
+- **連線**：Wi-Fi 直連 Muse 雲端（TLS 憑證驗證永遠開啟、Noise XX 加密會話），不需電腦或樹莓派中繼；斷線自動退避重連。
+
+### 安裝（VPK）
+
+前提：PS Vita 已改機（3.65 Ensō 建議）、裝有 VitaShell、連上 2.4 GHz Wi-Fi。
+
+1. 取得 `muse_gadget_phase3.vpk`（GitHub Release 附件，或自己 build，見下方）。
+2. 用 VitaShell 的 USB 或 FTP 把 VPK 傳到 Vita（例如 `ux0:/`）。
+3. 在 VitaShell 選取 VPK 安裝（Title ID `MUSEV0002`；新版直接覆蓋安裝即可，配對檔與設定不受影響）。
+4. 完成下方配對後，從 LiveArea 開啟 Muse Gadget。
+
+### 配對（一次性）
+
+Vita 沒有 BLE，無法直接與 Muse app 配對；先在有 BLE 的裝置配對，再移轉憑證：
+
+1. 在 Windows 11 PC 用 repo 內 `tools/windows-pairing/` 配對工具與 Muse app 配對（步驟見該資料夾 README；注意 Windows 電腦名稱需改為 `MuseGadget` 才能被 app 找到，配對後可改回）。
+2. 把產生的 `identity.json`、`pairing.json` 與 `sdk_token` 三個檔案放到 Vita 的 `ux0:/data/muse/`（VitaShell USB/FTP；資料夾不存在就新建）。
+3. 開啟 app，狀態依序經過 refresh → fetch_vms → WSS → Noise → register 到 `connected` 即成功。沒有配對檔時 app 停在 `unpaired` 且不碰網路，放好檔案會自動開始連線。
+4. 配對成功後，刪除 PC 上的配對輸出與 `sdk_token.txt` 副本；一個 identity 一次只能給一台裝置用，不要同時在 PC/Pi 上跑同一身分。
+
+`ux0:/data/muse/` 檔案說明：
+
+| 檔案 | 用途 | 可否刪除 |
+|---|---|---|
+| `identity.json` | 裝置身分 | **不可刪**（刪了要重新配對） |
+| `pairing.json` | 配對憑證（token 等） | **不可刪** |
+| `sdk_token` | SDK token（refresh 用） | **不可刪** |
+| `settings.json` | 設定選單存檔 | 可刪（回復預設） |
+| `avatar.png` | 自訂角色圖（自己放的） | 可刪（改用其他樣式） |
+| `link.log` | 診斷 log（不含 token/聊天內容） | 可刪 |
+| `voice.wav` | 最近一次錄音（驗證用） | 可刪 |
+| `cacert.pem` | 自行更新的 CA bundle（選用，覆蓋 VPK 內建） | 可刪（改用內建） |
+
+憑證在記憶卡上是明文，任何 homebrew 都讀得到，請自行保管，不要分享或 commit。
+
+### 按鍵對照
+
+| 按鍵 | 動作 |
+|---|---|
+| △ | 今日摘要 |
+| SELECT 短按 | 待辦提醒 |
+| SELECT 長按（≥0.5 秒） | 開啟設定選單 |
+| × | 天氣如何？ |
+| L | 股價（先顯示 0050 元大台灣50） |
+| □ | 清除對話 |
+| 按住 R | 語音錄音，放開送出（上限 30 秒，太短自動取消） |
+| ○ | IME 輸入（中文/英文，Enter 送出） |
+| ↑ / ↓ | 捲動回答文字 |
+| START | 退出（IME/設定開啟時先關閉它們） |
+| 觸控 | 點底部列開 IME、點右上角「設定」開選單、拖曳捲動文字、點選單列切換設定 |
+
+回合進行中（等待/串流回覆）送出會被拒，避免連發。
+
+### 設定選單
+
+長按 SELECT 或點右上角「設定」開啟；↑↓ 選擇、○ 或 ←/→ 切換、× 關閉（也可點選單列切換、點選單外關閉）。設定存 `ux0:/data/muse/settings.json`，每次切換即寫入，下次啟動自動載入；刪掉該檔回復預設。
+
+| 項目 | 選項 |
+|---|---|
+| Avatar 樣式 | 官方像素（mood clips）/ 毛絨大頭照 / 自訂圖片 / 無角色（純文字） |
+| 像素濾鏡 | 銳利像素（point）/ 平滑（linear） |
+| 角色大小 | 大 / 中 / 小 |
+| 語音回覆 | 開 / 關（關閉時不播放 TTS，文字照常） |
+| 主題 | 淺色 / 深色 |
+
+自訂圖片：放一張 PNG 到 `ux0:/data/muse/avatar.png`（建議去背透明、直式），選「自訂圖片」即顯示，不需重編 VPK。所選樣式的圖檔若不存在（例如沒用 SDK 建置、沒有官方 clips，或還沒放自訂圖），app 自動 fallback 到可用樣式，不會 crash。官方只有一種像素角色（mood clips 換表情/顏色）；SDK 的 avatar 工具是把任意圖片轉成像素 pack。
+
+### 別人如何 build（從 GitHub 建自己的版本）
+
+官方 avatar 是 Meta 的角色，SDK 的 Apache licence 不涵蓋，產出的 clip 不能放進本 repo 或 Release；每個人從自己的 SDK copy 在本機產生、自己裝置使用（比照 wobsoriano/muse-gadget-psp）。
+
+```sh
+# 1. clone 本 repo
+git clone https://github.com/tamago797/muse-gadget-psvita
+cd muse-gadget-psvita
+
+# 2. clone 官方 SDK（只用來產生 avatar clips，不入 repo）
+git clone https://github.com/facebookincubator/muse-gadget-sdk ~/muse-gadget-sdk
+
+# 3. 建置（需要 VitaSDK + Pillow；gen_avatar 會自動產 sheets）
+export VITASDK="$HOME/vitasdk"
+export PATH="$VITASDK/bin:$PATH"
+export MUSE_GADGET_SDK="$HOME/muse-gadget-sdk"
+cmake -S phase3/vita-client -B build-vita
+cmake --build build-vita
+# 產物：build-vita/muse_gadget.vpk
+```
+
+沒有 SDK 也能 build：不設 `MUSE_GADGET_SDK`（或路徑不存在）時 CMake 只警告、不產像素 clips，VPK 照常產出，app 執行時 fallback 毛絨大頭照或無角色。注意 cacert.pem / jansson dtoa.c 尚待補推（見已知限制），fresh clone 需先自行補上才能 build。
+
+### 已知限制
+
+- `cacert.pem`、`third_party/jansson/src/dtoa.c`、`assets/hatch.jpg`、`.github/workflows/` 更新尚待從 Raspberry Pi 補推（大檔/binary 超出目前推送方式）；補推前 fresh clone 需自行補 cacert/dtoa。
+- 官方 avatar clip 不可入 repo/Release（授權）；自產自用。
+- 憑證（identity/pairing/sdk_token）在 `ux0:/data/muse/` 明文存放。
+- 只支援 2.4 GHz Wi-Fi（Vita 硬體限制）；PCH-1000 無內建使用者空間與麥克風差異請自行評估，開發/驗證機為 PCH-2000。
+- 聊天顯示最近一問一答（非完整歷史）；長回覆可捲動。
+
 
 ---
 
 ## 目錄
 
+- [使用手冊（00.54）](#使用手冊0054)
 - [專案目標](#專案目標)
 - [逐步完成流程圖 (Step-by-Step Diagram)](#逐步完成流程圖-step-by-step-diagram)
 - [系統通訊與配對架構圖](#系統通訊與配對架構圖)

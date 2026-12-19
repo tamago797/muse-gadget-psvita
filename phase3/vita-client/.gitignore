@@ -1,0 +1,7 @@
+# Avatar clips are Meta's character, rendered locally from your own
+# Muse Gadget SDK copy (tools/gen_avatar.py). Never commit them.
+assets/avatar/
+avatar/
+*.png
+!sce_sys/**/*.png
+build*/
