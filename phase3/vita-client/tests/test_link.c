@@ -868,13 +868,22 @@ int main(void) {
         }
         /* ---- approvals.snapshot: pending 1 -> 0 ---- */
         {
+            /* real schema keys seen on device 2026-12-19:
+             * emitted_at_ms/pending_approvals/recent_approvals/
+             * schema_version; recent must not count as pending */
             const char *ap1 =
                 "{\"type\":\"event\",\"event\":\"approvals.snapshot\","
-                "\"payload\":{\"pending\":[{\"title\":\"GitHub 寫入\","
-                "\"id\":\"ap-1\"}]}}\n";
+                "\"payload\":{\"emitted_at_ms\":1797669321000,"
+                "\"pending_approvals\":[{\"title\":\"GitHub 寫入\","
+                "\"id\":\"ap-1\"}],"
+                "\"recent_approvals\":[{\"title\":\"old\"}],"
+                "\"schema_version\":1}}\n";
             const char *ap0 =
                 "{\"type\":\"event\",\"event\":\"approvals.snapshot\","
-                "\"payload\":{\"pending_count\":0,\"pending\":[]}}\n";
+                "\"payload\":{\"emitted_at_ms\":1797669322000,"
+                "\"pending_approvals\":[],"
+                "\"recent_approvals\":[{\"title\":\"GitHub 寫入\"}],"
+                "\"schema_version\":1}}\n";
             server_send_chunk(srv.current_ws, srv.current_ws->chat_sub_stream_id, ap1, strlen(ap1));
             int seen1 = 0; char ap_title[128] = "";
             for (int i = 0; i < 10 && !seen1; i++) {
