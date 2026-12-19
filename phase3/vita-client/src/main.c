@@ -654,7 +654,8 @@ static struct {
     int size;         /* 0 large, 1 medium, 2 small */
     int tts;          /* 1 spoken replies on */
     int dark;         /* 0 light theme, 1 dark */
-} settings = { AV_PIXEL, 0, 0, 1, 0 };
+    int approval_notify; /* 1 banner+beep on pending approvals */
+} settings = { AV_PIXEL, 0, 0, 1, 0, 1 };
 static int settings_open = 0;
 static int settings_sel = 0;
 #define SETTINGS_PATH "ux0:/data/muse/settings.json"
@@ -682,15 +683,18 @@ static void settings_load(void) {
                                       settings.tts, 0, 1);
     settings.dark = settings_parse_int(json, "\"dark\"",
                                        settings.dark, 0, 1);
+    settings.approval_notify = settings_parse_int(
+        json, "\"approval_notify\"", settings.approval_notify, 0, 1);
     free(json);
 }
 static void settings_save(void) {
     char json[256];
     int n = snprintf(json, sizeof(json),
         "{\n  \"avatar_style\": %d,\n  \"smooth\": %d,\n"
-        "  \"size\": %d,\n  \"tts\": %d,\n  \"dark\": %d\n}\n",
+        "  \"size\": %d,\n  \"tts\": %d,\n  \"dark\": %d,\n"
+        "  \"approval_notify\": %d\n}\n",
         settings.avatar_style, settings.smooth, settings.size,
-        settings.tts, settings.dark);
+        settings.tts, settings.dark, settings.approval_notify);
     if (n > 0)
         muse_file_write_atomic(SETTINGS_PATH, json,
                                (size_t)(n < (int)sizeof(json)
@@ -899,11 +903,86 @@ static void draw_rounded_bar(float x, float y, float w, float h,
 }
 
 
+
+/* ------------------------------------------ approvals (00.55)
+ * The SDK has no approval API: permission cards can only be
+ * answered in the phone app. approvals.snapshot events on the
+ * chat stream drive a banner + beep so the user knows to check
+ * their phone; it clears itself when pending returns to 0. */
+static int approvals_pending = 0;
+static char approvals_title[160] = "";
+static volatile int beep_busy = 0;
+static int beep_thread(SceSize args, void *argp) {
+    (void)args; (void)argp;
+    int port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_BGM, 1024,
+                                   48000, SCE_AUDIO_OUT_MODE_MONO);
+    if (port >= 0) {
+        int vol[2] = {SCE_AUDIO_OUT_MAX_VOL / 2,
+                      SCE_AUDIO_OUT_MAX_VOL / 2};
+        sceAudioOutSetVolume(port,
+                             SCE_AUDIO_VOLUME_FLAG_L_CH |
+                                 SCE_AUDIO_VOLUME_FLAG_R_CH,
+                             vol);
+        static int16_t buf[1024];
+        for (int beep = 0; beep < 2; beep++) {
+            for (int grain = 0; grain < 6; grain++) {
+                for (int i = 0; i < 1024; i++) {
+                    float t = (grain * 1024 + i) / 48000.0f;
+                    float env = 1.0f - grain / 6.0f;
+                    buf[i] = (int16_t)(sinf(6.28318f * 880.0f * t) *
+                                       9000.0f * env);
+                }
+                sceAudioOutOutput(port, buf);
+            }
+            memset(buf, 0, sizeof(buf));
+            for (int grain = 0; grain < 3; grain++)
+                sceAudioOutOutput(port, buf);
+        }
+        sceAudioOutReleasePort(port);
+    }
+    beep_busy = 0;
+    return 0;
+}
+static void approvals_beep(void) {
+    if (beep_busy || play_busy) return; /* never talk over TTS */
+    beep_busy = 1;
+    SceUID thid = sceKernelCreateThread("muse_beep", beep_thread,
+                                        0x10000100, 0x10000, 0, 0,
+                                        NULL);
+    if (thid < 0 || sceKernelStartThread(thid, 0, NULL) < 0)
+        beep_busy = 0;
+}
+static void draw_approvals_banner(vita2d_pgf *font) {
+    if (!settings.approval_notify || approvals_pending <= 0) return;
+    float pulse = 0.5f + 0.5f * sinf(frame_no * 0.12f);
+    int alpha = 0xC8 + (int)(0x37 * pulse);
+    float bw = 620, bh = approvals_title[0] ? 64 : 44;
+    float bx = (960 - bw) / 2, by = 14;
+    vita2d_draw_rectangle(bx, by, bw, bh,
+                          RGBA8(0xB4, 0x53, 0x09, alpha));
+    vita2d_draw_rectangle(bx, by, bw, 3,
+                          RGBA8(0xF5, 0x9E, 0x0B, 0xFF));
+    char line[128];
+    snprintf(line, sizeof(line),
+             "⚠ 有 %d 個待授權，請在手機 app 確認",
+             approvals_pending);
+    int w = vita2d_pgf_text_width(font, 0.92f, line);
+    vita2d_pgf_draw_text(font, (960 - w) / 2, by + 30,
+                         RGBA8(0xFF, 0xFF, 0xFF, 0xFF), 0.92f, line);
+    if (approvals_title[0]) {
+        int tw = vita2d_pgf_text_width(font, 0.78f, approvals_title);
+        vita2d_pgf_draw_text(font, (960 - tw) / 2, by + 54,
+                             RGBA8(0xFF, 0xE8, 0xC8, 0xFF), 0.78f,
+                             approvals_title);
+    }
+}
+
 /* ------------------------------------------------ settings menu */
-#define SETTINGS_ROWS 5
+#define SETTINGS_ROWS 6
 static const char *settings_label(int row) {
     static const char *labels[SETTINGS_ROWS] = {
-        "Avatar 樣式", "像素濾鏡", "角色大小", "語音回覆", "主題"};
+        "Avatar 樣式", "像素濾鏡", "角色大小", "語音回覆", "主題",
+        "待授權通知"};
     return labels[row];
 }
 static const char *settings_value(int row) {
@@ -918,7 +997,8 @@ static const char *settings_value(int row) {
         return settings.size == 0 ? "大" :
                settings.size == 1 ? "中" : "小";
     case 3: return settings.tts ? "開" : "關";
-    default: return settings.dark ? "深色" : "淺色";
+    case 4: return settings.dark ? "深色" : "淺色";
+    default: return settings.approval_notify ? "開" : "關";
     }
 }
 static void settings_cycle(int row) {
@@ -930,13 +1010,14 @@ static void settings_cycle(int row) {
         break;
     case 2: settings.size = (settings.size + 1) % 3; break;
     case 3: settings.tts = !settings.tts; break;
-    default: settings.dark = !settings.dark; break;
+    case 4: settings.dark = !settings.dark; break;
+    default: settings.approval_notify = !settings.approval_notify; break;
     }
     settings_save();
 }
 static void draw_settings_menu(vita2d_pgf *font) {
     vita2d_draw_rectangle(0, 0, 960, 544, RGBA8(0x10,0x14,0x20,0x99));
-    float px = 280, py = 96, pw = 400, ph = 352;
+    float px = 280, py = 72, pw = 400, ph = 400;
     vita2d_draw_rectangle(px, py, pw, ph,
                           settings.dark ? RGBA8(0x22,0x2C,0x42,0xFF)
                                         : RGBA8(0xFF,0xFF,0xFF,0xFF));
@@ -1004,7 +1085,7 @@ int main(int argc, char *argv[]) {
     cfg.factory = tls_factory;
     cfg.destroy = tls_destroy;
     cfg.display_name = "PS Vita";
-    cfg.version = "0.5.4";
+    cfg.version = "0.5.5";
     cfg.timeout_ms = 15000;
     g_link = muse_link_create(&cfg);
     SceUID thid = sceKernelCreateThread("muse_link", link_thread,
@@ -1100,6 +1181,13 @@ int main(int argc, char *argv[]) {
                 waiting_reply = 0;
             } else if (ev.type == MUSE_CHAT_STATUS && ev.text[0]) {
                 snprintf(status_line, sizeof(status_line), "%s", ev.text);
+            } else if (ev.type == MUSE_CHAT_APPROVALS) {
+                if (settings.approval_notify &&
+                    ev.value > approvals_pending && ev.value > 0)
+                    approvals_beep();
+                approvals_pending = ev.value;
+                snprintf(approvals_title, sizeof(approvals_title),
+                         "%s", ev.text ? ev.text : "");
             } else if (ev.type == MUSE_CHAT_AUDIO && ev.data) {
                 if (settings.tts) {
                     voice_play_mp3(ev.data, ev.data_len);
@@ -1163,8 +1251,8 @@ int main(int argc, char *argv[]) {
             if (touch.reportNum > 0 && touch_prev_y < 0) {
                 int tx = touch.report[0].x * 960 / 1920;
                 int ty = touch.report[0].y * 544 / 1088;
-                if (tx >= 280 && tx < 680 && ty >= 140 && ty < 380) {
-                    int row = (ty - 140) / 48;
+                if (tx >= 280 && tx < 680 && ty >= 120 && ty < 408) {
+                    int row = (ty - 120) / 48;
                     if (row >= 0 && row < SETTINGS_ROWS) {
                         settings_sel = row;
                         settings_cycle(row);
@@ -1393,6 +1481,7 @@ int main(int argc, char *argv[]) {
                                      "ux0:/data/muse/");
         }
 
+        draw_approvals_banner(font);
         draw_gear(font);
         if (settings_open) draw_settings_menu(font);
 

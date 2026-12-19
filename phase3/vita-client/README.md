@@ -1,15 +1,16 @@
-# Muse Gadget for PS Vita — vita-client（00.54）
+# Muse Gadget for PS Vita — vita-client（00.55）
 
-狀態：**00.54 全功能實機驗證**（2026-12-19，PCH-2000 / 3.65
+狀態：**00.55**（00.54 全功能實機驗證；00.55 待授權通知待實機確認）（2026-12-19，PCH-2000 / 3.65
 Ensō，Title ID `MUSEV0002`）。原生 C client：token refresh →
 fetch_vms → WSS → Noise XX → link.register → 聊天串流（文字 +
 語音 + TTS），PSP 版風格 UI，官方 SDK avatar mood clips，
-設定選單（avatar 樣式/濾鏡/大小/語音/主題）。Host 測試
-37 + 45 項全過。使用者操作手冊見 repo 根目錄 README
-「使用手冊（00.54）」；本檔是 vita-client 的架構、建置與
+設定選單（avatar 樣式/濾鏡/大小/語音/主題/待授權通知）。
+00.55 新增待授權通知（approvals.snapshot 橫幅 + 提示音，
+idle 也能收到；授權仍需手機 app）。Host 測試 37 + 47 項全過。
+使用者操作手冊見 repo 根目錄 README「使用手冊（00.55）」；本檔是 vita-client 的架構、建置與
 開發筆記。
 
-## 使用手冊摘要（00.54）
+## 使用手冊摘要（00.55）
 
 - **安裝**：VitaShell（USB/FTP）傳 `muse_gadget_phase3.vpk`
   到 Vita 後安裝；新版覆蓋安裝，配對檔與設定不受影響。
@@ -23,8 +24,11 @@ fetch_vms → WSS → Noise XX → link.register → 聊天串流（文字 +
   IME、點右上角開設定、拖曳捲動。
 - **設定選單**：avatar 樣式（官方像素 / 毛絨大頭照 /
   自訂圖片 `ux0:/data/muse/avatar.png` / 無角色）、像素濾鏡
-  （銳利/平滑）、角色大小、語音回覆開關、淺深主題；存
-  `ux0:/data/muse/settings.json`。
+  （銳利/平滑）、角色大小、語音回覆開關、淺深主題、
+  待授權通知開關；存 `ux0:/data/muse/settings.json`。
+- **待授權通知（00.55）**：有待授權時頂部琥珀色脈動橫幅
+  + 提示音，idle 也能收到，授權完自動消失；授權本身
+  仍需在手機 app 按（SDK 無授權 API）。
 - **別人 build**：clone 本 repo + 官方 SDK，
   `MUSE_GADGET_SDK=...` 建置自動產 avatar sheets；無 SDK
   也能 build 並 fallback。官方 avatar 不可入 repo/Release
@@ -48,7 +52,7 @@ src/
 └── main.c              self-test + 狀態畫面（狀態機跑 worker thread）
 tests/
 ├── test_proto.c        協議核心 host 測試（37 項，里程碑 1）
-├── test_link.c         假伺服器 mock 測試（45 項：連線/聊天/語音）
+├── test_link.c         假伺服器 mock 測試（47 項：連線/聊天/語音/待授權）
 └── run.sh              兩套一起跑
 third_party/jansson/    vendored jansson 2.15.1（MIT，含 LICENSE）
 third_party/minimp3/    minimp3（CC0，TTS MP3 解碼）
@@ -128,7 +132,7 @@ idle ── link.unpaired 事件 ─► unpaired by Muse
 ```sh
 phase3/vita-client/tests/run.sh
 # 37 passed, 0 failed   (test_proto)
-# 45 passed, 0 failed   (test_link)
+# 47 passed, 0 failed   (test_link)
 ```
 
 `test_link` 以腳本化假 transport 模擬伺服器：pairing/identity
@@ -349,6 +353,17 @@ clip：boot / idle / listening（藍）/ thinking（粉紫）/ speaking
 `python3 tools/gen_avatar.py <sdk> <out-dir>`。比照
 wobsoriano/muse-gadget-psp 的做法。LiveArea ICON 仍用大頭照。
 
+## 待授權通知（00.55）
+
+SDK 沒有授權 API，權限卡片只能在手機 app 按。app 會解析聊天
+串流的 `approvals.snapshot` 事件（連線後即主動開啟 subscribe
+串流，沒聊天也會收到）：有待授權時畫面頂部跳脈動橫幅
+「⚠ 有 N 個待授權，請在手機 app 確認」+ 第一則標題，並發
+短提示音（TTS 播放中不打擾）；在手機授權完、pending 歸零後
+橫幅自動消失。設定選單「待授權通知」可關閉（預設開）。
+真實事件 schema 未公開，解析採防禦式多形狀（pending 陣列 /
+pending_count / snapshot 包裝等），log 只記 count 與欄位名。
+
 ## 設定選單（00.54）
 
 長按 **SELECT**（短按仍是待辦提醒）或點右上角齒輪開啟設定，
@@ -362,6 +377,7 @@ wobsoriano/muse-gadget-psp 的做法。LiveArea ICON 仍用大頭照。
 | 角色大小 | 大 / 中 / 小 |
 | 語音回覆 | 開 / 關（關閉時不播放 TTS，文字照常） |
 | 主題 | 淺色 / 深色 |
+| 待授權通知 | 開 / 關（見上「待授權通知（00.55）」） |
 
 官方只有一種像素角色樣式（mood clips 換表情/顏色，不是換
 角色）；SDK 的 avatar 工具是把任意圖片轉成像素 pack。VPK 內
