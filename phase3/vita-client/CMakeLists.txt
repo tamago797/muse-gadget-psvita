@@ -21,7 +21,7 @@ include("${VITASDK}/share/vita.cmake" REQUIRED)
 
 set(VITA_APP_NAME "Muse Gadget")
 set(VITA_TITLEID  "MUSEV0002")
-set(VITA_VERSION  "00.55")
+set(VITA_VERSION  "00.58")
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Os")
 include_directories(third_party/jansson/src)
