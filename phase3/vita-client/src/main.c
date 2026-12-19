@@ -174,21 +174,82 @@ static int scroll_px = 0;      /* 0 = pinned to bottom */
 static int waiting_reply = 0;
 static char status_line[256] = "";
 
+
+/* PGF/font safety (00.56 GPU-crash hardening): replies can carry
+ * emoji, symbols and markdown that the system PGF has no glyphs
+ * for, and snprintf truncation can split a UTF-8 sequence. Both
+ * feed invalid/unsupported codepoints to vita2d_pgf_draw_text
+ * every frame. Sanitize once on ingest: keep printable ASCII,
+ * Latin/CJK/punctuation ranges, drop controls, emoji and symbols
+ * outside the font's coverage, and never split a sequence. */
+static int utf8_decode(const unsigned char *p, unsigned int *cp) {
+    if (p[0] < 0x80) { *cp = p[0]; return 1; }
+    if ((p[0] & 0xE0) == 0xC0 && (p[1] & 0xC0) == 0x80) {
+        *cp = ((p[0] & 0x1F) << 6) | (p[1] & 0x3F);
+        return *cp >= 0x80 ? 2 : 0;
+    }
+    if ((p[0] & 0xF0) == 0xE0 && (p[1] & 0xC0) == 0x80 &&
+        (p[2] & 0xC0) == 0x80) {
+        *cp = ((p[0] & 0x0F) << 12) | ((p[1] & 0x3F) << 6) |
+              (p[2] & 0x3F);
+        return *cp >= 0x800 ? 3 : 0;
+    }
+    if ((p[0] & 0xF8) == 0xF0 && (p[1] & 0xC0) == 0x80 &&
+        (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80) {
+        *cp = ((p[0] & 0x07) << 18) | ((p[1] & 0x3F) << 12) |
+              ((p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+        return (*cp >= 0x10000 && *cp <= 0x10FFFF) ? 4 : 0;
+    }
+    return 0;
+}
+static int cp_renderable(unsigned int cp) {
+    if (cp == '\n' || cp == '\t') return 1;
+    if (cp < 0x20 || cp == 0x7F) return 0;
+    if (cp < 0x2500) return 1;              /* ASCII..general punct */
+    if (cp >= 0x3000 && cp <= 0x30FF) return 1; /* CJK punct/kana */
+    if (cp >= 0x3400 && cp <= 0x9FFF) return 1; /* CJK ideographs */
+    if (cp >= 0xF900 && cp <= 0xFAFF) return 1;
+    if (cp >= 0xFF00 && cp <= 0xFFEF) return 1; /* fullwidth */
+    return 0; /* emoji, symbols (incl. warning sign), dingbats */
+}
+/* Copy src into dst[cap], sanitized + UTF-8-safe. Returns length. */
+static size_t copy_sanitized(char *dst, size_t cap, const char *src) {
+    size_t o = 0;
+    const unsigned char *p = (const unsigned char *)(src ? src : "");
+    while (*p && o + 1 < cap) {
+        unsigned int cp = 0;
+        int n = utf8_decode(p, &cp);
+        if (n == 0) { p++; continue; }      /* invalid byte: skip */
+        if (cp_renderable(cp)) {
+            if (o + (size_t)n >= cap) break;
+            memcpy(dst + o, p, (size_t)n);
+            o += (size_t)n;
+        }
+        p += n;
+    }
+    dst[o] = 0;
+    return o;
+}
+static void voice_log(const char *msg); /* fwd: breadcrumbs */
+
 static void add_msg(int from_user, const char *text) {
     if (nmsgs == MAX_MSGS) {
         memmove(&msgs[0], &msgs[1], sizeof(chat_msg) * (MAX_MSGS - 1));
         nmsgs--;
     }
     msgs[nmsgs].from_user = from_user;
-    snprintf(msgs[nmsgs].text, MSG_TEXT_CAP, "%s", text ? text : "");
+    copy_sanitized(msgs[nmsgs].text, MSG_TEXT_CAP, text);
     nmsgs++;
     scroll_px = 0;
 }
 static void append_reply(const char *delta) {
+    if (!delta) return;
     if (nmsgs == 0 || msgs[nmsgs - 1].from_user)
         add_msg(0, "");
     size_t cur = strlen(msgs[nmsgs - 1].text);
-    snprintf(msgs[nmsgs - 1].text + cur, MSG_TEXT_CAP - cur, "%s", delta);
+    if (cur + 1 < MSG_TEXT_CAP)
+        copy_sanitized(msgs[nmsgs - 1].text + cur,
+                       MSG_TEXT_CAP - cur, delta);
     scroll_px = 0;
 }
 static void set_reply_final(const char *text) {
@@ -196,7 +257,13 @@ static void set_reply_final(const char *text) {
     if (nmsgs == 0 || msgs[nmsgs - 1].from_user)
         add_msg(0, text);
     else
-        snprintf(msgs[nmsgs - 1].text, MSG_TEXT_CAP, "%s", text);
+        copy_sanitized(msgs[nmsgs - 1].text, MSG_TEXT_CAP, text);
+    {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "render reply final len=%lu",
+                 (unsigned long)strlen(msgs[nmsgs - 1].text));
+        voice_log(msg);
+    }
     scroll_px = 0;
 }
 
@@ -205,6 +272,32 @@ static int in_cjk_group(unsigned int c) {
 }
 static int in_latin_group(unsigned int c) {
     return c < 0x2E80;
+}
+
+/* Per-codepoint width cache (00.58): the old wrap measured the
+ * whole growing line for every character (O(n^2) glyph lookups,
+ * re-run on every delta), churning the PGF glyph cache during
+ * streaming -- the likely GPU-crash trigger at reply len ~161.
+ * Measure each codepoint once, cache it, accumulate widths. */
+#define CHAR_W_CACHE 512
+static struct { unsigned int cp; int w; } char_w_cache[CHAR_W_CACHE];
+static int char_width(vita2d_pgf *font, float scale,
+                      const char *q, int clen) {
+    unsigned int cp = 0;
+    utf8_decode((const unsigned char *)q, &cp);
+    unsigned int slot = (cp * 2654435761u) % CHAR_W_CACHE;
+    if (char_w_cache[slot].cp == cp && cp != 0)
+        return char_w_cache[slot].w;
+    char one[8];
+    memcpy(one, q, (size_t)clen);
+    one[clen] = 0;
+    int w = vita2d_pgf_text_width(font, scale, one);
+    if (w < 0) w = 0;
+    if (cp != 0) {
+        char_w_cache[slot].cp = cp;
+        char_w_cache[slot].w = w;
+    }
+    return w;
 }
 
 /* Wrap UTF-8 text to max_width px; returns line count, fills lines. */
@@ -224,6 +317,7 @@ static int wrap_text(vita2d_pgf *font, float scale, const char *text,
         /* take chars until width exceeded or newline */
         char line[512];
         int len = 0;
+        int cur_w = 0;
         const char *q = p;
         const char *last_break = NULL;
         int last_break_len = 0;
@@ -237,11 +331,12 @@ static int wrap_text(vita2d_pgf *font, float scale, const char *text,
             memcpy(line + len, q, (size_t)clen);
             len += clen;
             line[len] = 0;
-            if (vita2d_pgf_text_width(font, scale, line) > max_width) {
+            cur_w += char_width(font, scale, q, clen);
+            if (cur_w > max_width) {
                 len -= clen;
                 line[len] = 0;
                 if (last_break && last_break > p &&
-                    vita2d_pgf_text_width(font, scale, line) > max_width / 2) {
+                    cur_w > max_width / 2) {
                     /* break at last space if reasonable */
                     len = last_break_len;
                     line[len] = 0;
@@ -526,8 +621,19 @@ static void voice_record_stop_send(void) {
 static uint8_t *play_mp3 = NULL;
 static size_t play_mp3_len = 0;
 static volatile int play_busy = 0;
+static volatile int beep_busy; /* fwd: serialize audio ports */
 static int play_thread(SceSize args, void *argp) {
     (void)args; (void)argp;
+    /* Never open a second BGM port while the approvals beep is
+     * playing (approvals event can precede the AUDIO event in the
+     * same poll loop, so the beep may already be running). */
+    for (int i = 0; beep_busy && i < 300; i++) muse_sleep_ms(10);
+    {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "tts decode start len=%lu",
+                 (unsigned long)play_mp3_len);
+        voice_log(msg);
+    }
     mp3dec_t dec;
     mp3dec_init(&dec);
     static int16_t pcm[MINIMP3_MAX_SAMPLES_PER_FRAME];
@@ -540,12 +646,25 @@ static int play_thread(SceSize args, void *argp) {
         int samples = mp3dec_decode_frame(
             &dec, play_mp3 + off, (int)(play_mp3_len - off), pcm,
             &info);
-        if (info.frame_bytes <= 0) break;
+        if (info.frame_bytes <= 0 ||
+            (size_t)info.frame_bytes > play_mp3_len - off) break;
         off += (size_t)info.frame_bytes;
-        if (samples <= 0) continue;
+        if (samples <= 0 || samples > 1152) continue;
+        if (port >= 0 && (info.channels != channels ||
+                          info.hz != hz))
+            break; /* stream format changed mid-file: stop safely */
         if (port < 0) {
             channels = info.channels == 2 ? 2 : 1;
             hz = info.hz;
+            if (hz != 8000 && hz != 11025 && hz != 12000 &&
+                hz != 16000 && hz != 22050 && hz != 24000 &&
+                hz != 32000 && hz != 44100 && hz != 48000) {
+                char msg[96];
+                snprintf(msg, sizeof(msg),
+                         "tts unsupported hz=%d, skipping", hz);
+                voice_log(msg);
+                break;
+            }
             port = sceAudioOutOpenPort(
                 SCE_AUDIO_OUT_PORT_TYPE_BGM, 1024, hz,
                 channels == 2 ? SCE_AUDIO_OUT_MODE_STEREO
@@ -594,20 +713,31 @@ static int play_thread(SceSize args, void *argp) {
         }
         sceAudioOutReleasePort(port);
     }
+    {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "tts play done off=%lu port=%d",
+                 (unsigned long)off, port);
+        voice_log(msg);
+    }
     free(play_mp3);
     play_mp3 = NULL;
     play_mp3_len = 0;
     play_busy = 0;
-    voice_log("tts play done");
     return 0;
 }
+#define TTS_MAX_MP3 (2 * 1024 * 1024)
 static void voice_play_mp3(uint8_t *data, size_t len) {
+    if (!data || len == 0 || len > TTS_MAX_MP3) {
+        voice_log("tts dropped: empty or oversized mp3");
+        free(data);
+        return;
+    }
     if (play_busy) { free(data); return; }
     play_mp3 = data;
     play_mp3_len = len;
     play_busy = 1;
     SceUID thid = sceKernelCreateThread("muse_tts", play_thread,
-                                        0x10000100, 0x40000, 0, 0,
+                                        0x10000100, 0x80000, 0, 0,
                                         NULL);
     if (thid < 0 || sceKernelStartThread(thid, 0, NULL) < 0) {
         free(play_mp3);
@@ -774,8 +904,8 @@ static void draw_sparkle(float x, float y, float r, unsigned int c) {
                      x + r * 0.45f, y - r * 0.45f, c);
 }
 static void draw_background(void) {
-    for (int y = 0; y < 544; y += 8)
-        vita2d_draw_rectangle(0, (float)y, 960, 8,
+    for (int y = 0; y < 544; y += 34)
+        vita2d_draw_rectangle(0, (float)y, 960, 34,
             lerp_color(col_bg_top(), col_bg_bottom(), y / 544.0f));
     float t = frame_no / 60.0f;
     /* drifting, twinkling sparkles in blue / pink / gold */
@@ -785,7 +915,7 @@ static void draw_background(void) {
         {60,470,7},{520,90,6},{700,480,9},{380,300,6},{640,120,8},
         {170,60,6},{880,400,9},{540,430,6},{300,240,5},{740,300,6},
         {40,190,6},{940,120,6}};
-    for (int i = 0; i < 22; i++) {
+    for (int i = 0; i < 12; i++) {
         float tw = 0.5f + 0.5f * sinf(frame_no * 0.045f + i * 1.7f);
         int a = 30 + (int)(130 * tw);
         unsigned int c;
@@ -816,7 +946,7 @@ static void draw_background(void) {
         }
     }
     /* soft bubbles slowly rising */
-    for (int i = 0; i < 10; i++) {
+    for (int i = 0; i < 5; i++) {
         float speed = 9.0f + (i % 4) * 4.0f;
         float y = 560.0f - fmodf(t * speed + i * 137.0f, 600.0f);
         float x = 70.0f + i * 95.0f + sinf(t * 0.6f + i * 2.0f) * 16.0f;
@@ -872,6 +1002,7 @@ static void draw_avatar(float target_x, float target_h,
         float h = avatar_h * breathe;
         float tw = (float)vita2d_texture_get_width(tex);
         float th = (float)vita2d_texture_get_height(tex);
+        if (tw <= 0 || th <= 0) return;
         float w = h * tw / th;
         if (w > 560.0f) { w = 560.0f; h = w * th / tw; }
         vita2d_draw_texture_scale(tex, avatar_x - w / 2,
@@ -887,6 +1018,7 @@ static void draw_avatar(float target_x, float target_h,
     if (!tex) return;
     unsigned long elapsed = frame_no - clip_start_frame;
     int idx = (int)(elapsed * 25 / 60) % CLIPS[mode].frames;
+    if (idx < 0) idx = 0;
     float scale = avatar_h / 64.0f;
     vita2d_draw_texture_part_scale(
         tex, avatar_x - avatar_h / 2, 502.0f - avatar_h,
@@ -911,7 +1043,7 @@ static void draw_rounded_bar(float x, float y, float w, float h,
  * their phone; it clears itself when pending returns to 0. */
 static int approvals_pending = 0;
 static char approvals_title[160] = "";
-static volatile int beep_busy = 0;
+static volatile int beep_busy = 0; /* defined here */
 static int beep_thread(SceSize args, void *argp) {
     (void)args; (void)argp;
     int port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_BGM, 1024,
@@ -947,7 +1079,7 @@ static void approvals_beep(void) {
     if (beep_busy || play_busy) return; /* never talk over TTS */
     beep_busy = 1;
     SceUID thid = sceKernelCreateThread("muse_beep", beep_thread,
-                                        0x10000100, 0x10000, 0, 0,
+                                        0x10000100, 0x20000, 0, 0,
                                         NULL);
     if (thid < 0 || sceKernelStartThread(thid, 0, NULL) < 0)
         beep_busy = 0;
@@ -964,7 +1096,7 @@ static void draw_approvals_banner(vita2d_pgf *font) {
                           RGBA8(0xF5, 0x9E, 0x0B, 0xFF));
     char line[128];
     snprintf(line, sizeof(line),
-             "⚠ 有 %d 個待授權，請在手機 app 確認",
+             "! 有 %d 個待授權，請在手機 app 確認",
              approvals_pending);
     int w = vita2d_pgf_text_width(font, 0.92f, line);
     vita2d_pgf_draw_text(font, (960 - w) / 2, by + 30,
@@ -1060,6 +1192,7 @@ static void draw_gear(vita2d_pgf *font) {
 int main(int argc, char *argv[]) {
     (void)argc; (void)argv;
     msgs = calloc(MAX_MSGS, sizeof(chat_msg));
+    if (!msgs) return 1;
     run_self_tests();
 
     sceSysmoduleLoadModule(SCE_SYSMODULE_NET);
@@ -1085,14 +1218,17 @@ int main(int argc, char *argv[]) {
     cfg.factory = tls_factory;
     cfg.destroy = tls_destroy;
     cfg.display_name = "PS Vita";
-    cfg.version = "0.5.5";
+    cfg.version = "0.5.8";
     cfg.timeout_ms = 15000;
     g_link = muse_link_create(&cfg);
     SceUID thid = sceKernelCreateThread("muse_link", link_thread,
                                         0x10000100, 0x100000, 0, 0, NULL);
     if (thid >= 0) sceKernelStartThread(thid, 0, NULL);
 
-    vita2d_init();
+    /* Larger temp pool: background + avatar + text draws each
+     * frame allocate vertices from it; the default pool can be
+     * exhausted mid-frame during streaming (GPU crash). */
+    vita2d_init_advanced(4 * 1024 * 1024);
     for (int i = 0; i < 9; i++) {
         char path[64];
         snprintf(path, sizeof(path), "app0:/avatar/%s.png",
@@ -1186,8 +1322,8 @@ int main(int argc, char *argv[]) {
                     ev.value > approvals_pending && ev.value > 0)
                     approvals_beep();
                 approvals_pending = ev.value;
-                snprintf(approvals_title, sizeof(approvals_title),
-                         "%s", ev.text ? ev.text : "");
+                copy_sanitized(approvals_title,
+                               sizeof(approvals_title), ev.text);
             } else if (ev.type == MUSE_CHAT_AUDIO && ev.data) {
                 if (settings.tts) {
                     voice_play_mp3(ev.data, ev.data_len);
@@ -1417,12 +1553,15 @@ int main(int argc, char *argv[]) {
             /* latest user question, small and grey */
             for (int i = nmsgs - 1; i >= 0; i--) {
                 if (msgs[i].from_user) {
-                    int nl = wrap_text(font, 0.8f, msgs[i].text, 540);
-                    for (int j = 0; j < nl && j < 2; j++)
-                        vita2d_pgf_draw_text(
-                            font, 372, 96 + j * 24,
-                            col_faint(), 0.8f,
-                            wrap_lines[j]);
+                    /* question on one sanitized line; do not
+                     * touch wrap_lines (reply wrap cache) */
+                    char qline[160];
+                    copy_sanitized(qline, sizeof(qline),
+                                   msgs[i].text);
+                    for (char *q = qline; *q; q++)
+                        if (*q == '\n') *q = ' ';
+                    vita2d_pgf_draw_text(font, 372, 96,
+                                         col_faint(), 0.8f, qline);
                     break;
                 }
             }
@@ -1430,8 +1569,35 @@ int main(int argc, char *argv[]) {
                                  col_muted(), 0.9f,
                                  "Muse");
             if (has_reply) {
-                int nl = wrap_text(font, 0.98f,
+                /* Rewrapping every frame calls pgf_text_width per
+                 * character (thousands of glyph lookups/frame on a
+                 * long reply) and churns the font glyph cache.
+                 * Cache by content hash; rewrap only on change. */
+                static unsigned long wrap_hash = 0;
+                static int wrap_nl = 0;
+                unsigned long h = 5381;
+                for (const unsigned char *q =
+                         (const unsigned char *)msgs[nmsgs - 1].text;
+                     *q; q++)
+                    h = h * 33 + *q;
+                static unsigned long wrap_frame = 0;
+                int nl;
+                /* Throttle rewrap to ~5 Hz while streaming (and
+                 * always once the turn is done): deltas arrive
+                 * many times a second and each rewrap touches the
+                 * font glyph cache. No file I/O per delta either. */
+                if (wrap_nl > 0 &&
+                    (h == wrap_hash ||
+                     (waiting_reply &&
+                      frame_no - wrap_frame < 12))) {
+                    nl = wrap_nl;
+                } else {
+                    nl = wrap_text(font, 0.98f,
                                    msgs[nmsgs - 1].text, 540);
+                    wrap_hash = h;
+                    wrap_nl = nl;
+                    wrap_frame = frame_no;
+                }
                 const int line_h = 33, top = 186, bottom = 496;
                 int total = nl * line_h;
                 int y = top;
@@ -1520,6 +1686,17 @@ int main(int argc, char *argv[]) {
                          (unsigned int)urc);
         }
         vita2d_swap_buffers();
+        if ((frame_no % 60) == 0) {
+            char phase[128];
+            int pn = snprintf(phase, sizeof(phase),
+                "frame=%lu state=%d waiting=%d msgs=%d\n",
+                frame_no, (int)st, waiting_reply, nmsgs);
+            if (pn > 0)
+                muse_file_write_atomic(
+                    "ux0:/data/muse/frame_phase.txt", phase,
+                    (size_t)(pn < (int)sizeof(phase)
+                                 ? pn : (int)sizeof(phase) - 1));
+        }
     }
     /* Clean exit. The old path freed the font and tore down GXM
      * (vita2d_fini) while the last swapped frame could still be
@@ -1542,6 +1719,8 @@ int main(int argc, char *argv[]) {
         sceImeDialogTerm();
         ime_open = 0;
     }
+    for (int i = 0; (play_busy || beep_busy) && i < 300; i++)
+        muse_sleep_ms(10);
     vita2d_wait_rendering_done();
     for (int i = 0; i < 9; i++)
         if (clip_tex[i]) vita2d_free_texture(clip_tex[i]);
