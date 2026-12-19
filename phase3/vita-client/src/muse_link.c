@@ -475,8 +475,23 @@ static void chat_queue_event(muse_link *l, muse_chat_event_type type,
         l->chat_events[idx].data = NULL;
         l->chat_events[idx].data_len = 0;
         l->chat_events[idx].value = 0;
-        l->chat_events[idx].text = strdup(text ? text : "");
-        if (l->chat_events[idx].text) l->chat_ev_count++;
+        const char *t = text ? text : "";
+        size_t tl = strlen(t);
+        int truncated = tl > 8192;
+        if (truncated) tl = 8192; /* display cap; UI caps further */
+        l->chat_events[idx].text = malloc(tl + 1);
+        if (l->chat_events[idx].text) {
+            memcpy(l->chat_events[idx].text, t, tl);
+            l->chat_events[idx].text[tl] = 0;
+            /* do not split a UTF-8 sequence at the cap */
+            while (truncated && tl > 0 &&
+                   (l->chat_events[idx].text[tl - 1] & 0xC0) == 0x80)
+                l->chat_events[idx].text[--tl] = 0;
+            if (truncated && tl > 0 &&
+                (l->chat_events[idx].text[tl - 1] & 0xC0) == 0xC0)
+                l->chat_events[idx].text[tl - 1] = 0;
+            l->chat_ev_count++;
+        }
     }
     pthread_mutex_unlock(&l->lock);
 }
@@ -660,7 +675,7 @@ static int approvals_count_from(json_t *obj) {
         "pending_count", "pending", "count", "total", "num_pending"
     };
     static const char *array_keys[] = {
-        "pending", "approvals", "requests", "items", "pending_approvals"
+        "pending_approvals", "pending", "approvals", "requests", "items"
     };
     if (!obj) return -1;
     if (json_is_array(obj)) return (int)json_array_size(obj);
@@ -680,7 +695,7 @@ static int approvals_count_from(json_t *obj) {
 }
 static json_t *approvals_first_item(json_t *obj) {
     static const char *array_keys[] = {
-        "pending", "approvals", "requests", "items", "pending_approvals"
+        "pending_approvals", "pending", "approvals", "requests", "items"
     };
     if (json_is_array(obj))
         return json_array_size(obj) ? json_array_get(obj, 0) : NULL;
@@ -695,10 +710,23 @@ static json_t *approvals_first_item(json_t *obj) {
 static void approvals_title_from(json_t *item, char *out, size_t cap) {
     static const char *title_keys[] = {
         "title", "summary", "purpose", "description", "name",
-        "action", "tool", "label"
+        "action", "tool", "label", "message", "reason"
     };
     out[0] = 0;
     if (!json_is_object(item)) return;
+    /* real items may nest the request one level deep */
+    {
+        static const char *wrap_keys[] = {
+            "approval", "request", "detail", "payload"
+        };
+        for (size_t i = 0; i < sizeof(wrap_keys)/sizeof(wrap_keys[0]); i++) {
+            json_t *inner = json_object_get(item, wrap_keys[i]);
+            if (json_is_object(inner)) {
+                approvals_title_from(inner, out, cap);
+                if (out[0]) return;
+            }
+        }
+    }
     for (size_t i = 0; i < sizeof(title_keys) / sizeof(title_keys[0]); i++) {
         const char *t = json_str(item, title_keys[i]);
         if (t && *t) {
@@ -746,6 +774,26 @@ static void chat_handle_approvals(muse_link *l, json_t *payload) {
         snprintf(diag + off, sizeof(diag) - (size_t)off, "(array)");
     }
     chat_diag(l, diag);
+    /* first pending item field names (never values) so the real
+     * title field can be identified from link.log */
+    {
+        json_t *item = approvals_first_item(snap);
+        if (!item) item = approvals_first_item(payload);
+        if (json_is_object(item)) {
+            char d2[320];
+            int o2 = snprintf(d2, sizeof(d2),
+                              "chat diag approvals item_keys=");
+            const char *k; json_t *v;
+            json_object_foreach(item, k, v) {
+                if (o2 < 0 || o2 >= (int)sizeof(d2) - 2) break;
+                int n = snprintf(d2 + o2, sizeof(d2) - (size_t)o2,
+                                 "%s,", k);
+                if (n < 0) break;
+                o2 += n;
+            }
+            chat_diag(l, d2);
+        }
+    }
     chat_queue_approvals(l, count, title);
 }
 
@@ -1090,6 +1138,11 @@ static int chat_start_turn(muse_link *l, char *text,
      * "voice" so stream_tts can speak the reply. */
     json_t *obj = json_object();
     if (wav) {
+        char diag[128];
+        snprintf(diag, sizeof(diag),
+                 "chat diag voice post start wav_len=%lu",
+                 (unsigned long)wav_len);
+        chat_diag(l, diag);
         char *b64 = base64_encode(wav, wav_len);
         free(wav);
         if (!b64) {
@@ -1124,6 +1177,13 @@ static int chat_start_turn(muse_link *l, char *text,
     json_decref(obj);
     free(text);
     if (!body) { chat_fail_turn(l, "chat encode failed"); return -1; }
+    {
+        char diag[128];
+        snprintf(diag, sizeof(diag),
+                 "chat diag voice body_len=%lu",
+                 (unsigned long)strlen(body));
+        if (l->chat_voice_turn) chat_diag(l, diag);
+    }
     int rc = chat_send_request(l, "/chat/stream", body,
                                &l->chat_post_stream_id);
     free(body);
@@ -1282,7 +1342,7 @@ static int handle_service_payload(muse_link *l, const uint8_t *data,
             return 0;
         }
         if (b && bl) {
-            if (l->tts_len + bl > 4 * 1024 * 1024) {
+            if (l->tts_len + bl > 2 * 1024 * 1024) {
                 l->tts_stream_id = 0;
                 l->tts_len = 0;
                 chat_queue_event(l, MUSE_CHAT_STATUS, "TTS too large");
@@ -1304,7 +1364,13 @@ static int handle_service_payload(muse_link *l, const uint8_t *data,
                 uint8_t *mp3 = malloc(l->tts_len);
                 if (mp3) {
                     memcpy(mp3, l->tts_buf, l->tts_len);
-                    chat_diag(l, "chat diag tts done");
+                    {
+                        char d[96];
+                        snprintf(d, sizeof(d),
+                                 "chat diag tts done len=%lu",
+                                 (unsigned long)l->tts_len);
+                        chat_diag(l, d);
+                    }
                     chat_queue_audio(l, mp3, l->tts_len);
                 }
             } else {
