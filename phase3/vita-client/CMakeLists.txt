@@ -21,7 +21,7 @@ include("${VITASDK}/share/vita.cmake" REQUIRED)
 
 set(VITA_APP_NAME "Muse Gadget")
 set(VITA_TITLEID  "MUSEV0002")
-set(VITA_VERSION  "00.51")
+set(VITA_VERSION  "00.54")
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Os")
 include_directories(third_party/jansson/src)
@@ -80,18 +80,75 @@ vita_create_self(${PROJECT_NAME}.self ${PROJECT_NAME})
 ## normal RGBA texture packaged as app0:/avatar.png.
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 set(GEN_ASSETS ${CMAKE_CURRENT_BINARY_DIR}/assets)
-add_custom_command(
-  OUTPUT ${GEN_ASSETS}/avatar.png
-         ${GEN_ASSETS}/sce_sys/icon0.png
-         ${GEN_ASSETS}/sce_sys/livearea/contents/bg.png
-         ${GEN_ASSETS}/sce_sys/livearea/contents/startup.png
-  COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_assets.py
-          ${CMAKE_CURRENT_SOURCE_DIR}/assets/hatch.jpg ${GEN_ASSETS}
-  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_assets.py
-          ${CMAKE_CURRENT_SOURCE_DIR}/assets/hatch.jpg
-  COMMENT "Generating avatar + LiveArea icons"
-)
+set(VPK_EXTRA_FILES "")
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/assets/hatch.jpg)
+  add_custom_command(
+    OUTPUT ${GEN_ASSETS}/avatar.png
+           ${GEN_ASSETS}/sce_sys/icon0.png
+           ${GEN_ASSETS}/sce_sys/livearea/contents/bg.png
+           ${GEN_ASSETS}/sce_sys/livearea/contents/startup.png
+    COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_assets.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/assets/hatch.jpg ${GEN_ASSETS}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_assets.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/assets/hatch.jpg
+    COMMENT "Generating avatar + LiveArea icons"
+  )
+  # Plush portrait texture for the in-app avatar style setting.
+  list(APPEND VPK_EXTRA_FILES FILE ${GEN_ASSETS}/avatar.png avatar.png)
+else()
+  # No portrait source (fresh clone): stdlib-only sparkle icons,
+  # no plush texture; the app falls back to pixel/none avatar.
+  message(WARNING "assets/hatch.jpg not found: building without "
+                  "plush avatar texture (fallback icons)")
+  add_custom_command(
+    OUTPUT ${GEN_ASSETS}/sce_sys/icon0.png
+           ${GEN_ASSETS}/sce_sys/livearea/contents/bg.png
+           ${GEN_ASSETS}/sce_sys/livearea/contents/startup.png
+    COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_icons.py
+            ${GEN_ASSETS}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_icons.py
+    COMMENT "Generating fallback LiveArea icons"
+  )
+endif()
 add_custom_target(gen_icons DEPENDS ${GEN_ASSETS}/sce_sys/icon0.png)
+
+## Avatar mood clips are rendered from the Muse Gadget SDK's
+## default character by tools/gen_avatar.py. The character is
+## Meta's and not covered by the SDK licence, so the clips are
+## generated locally from your own SDK copy, gitignored, and must
+## never be committed or attached to a Release.
+if(NOT DEFINED MUSE_GADGET_SDK)
+  if(DEFINED ENV{MUSE_GADGET_SDK})
+    set(MUSE_GADGET_SDK "$ENV{MUSE_GADGET_SDK}")
+  else()
+    set(MUSE_GADGET_SDK "$ENV{HOME}/workspace/twatch-muse-gadget/muse-gadget-sdk")
+  endif()
+endif()
+set(AVATAR_CLIPS boot idle listening thinking speaking happy error off)
+if(EXISTS ${MUSE_GADGET_SDK}/esp32/avatar/muse_pixel.c)
+  set(AVATAR_SHEETS "")
+  foreach(clip ${AVATAR_CLIPS})
+    list(APPEND AVATAR_SHEETS ${GEN_ASSETS}/avatar/${clip}.png)
+    list(APPEND VPK_EXTRA_FILES
+         FILE ${GEN_ASSETS}/avatar/${clip}.png avatar/${clip}.png)
+  endforeach()
+  add_custom_command(
+    OUTPUT ${AVATAR_SHEETS}
+    COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_avatar.py
+            ${MUSE_GADGET_SDK} ${GEN_ASSETS}/avatar
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_avatar.py
+    COMMENT "Rendering avatar mood clips from SDK"
+  )
+  add_custom_target(gen_avatar DEPENDS ${AVATAR_SHEETS})
+else()
+  # No SDK copy: build still succeeds; the app detects the missing
+  # pixel clips at runtime and falls back to plush/no avatar.
+  # Clone https://github.com/facebookincubator/muse-gadget-sdk and
+  # set MUSE_GADGET_SDK to include the official pixel avatar.
+  message(WARNING "Muse Gadget SDK not found at ${MUSE_GADGET_SDK}: "
+                  "building without pixel avatar clips (fallback)")
+  add_custom_target(gen_avatar)
+endif()
 
 vita_create_vpk(${PROJECT_NAME}.vpk ${VITA_TITLEID} ${PROJECT_NAME}.self
   VERSION ${VITA_VERSION}
@@ -100,7 +157,7 @@ vita_create_vpk(${PROJECT_NAME}.vpk ${VITA_TITLEID} ${PROJECT_NAME}.self
   FILE ${GEN_ASSETS}/sce_sys/livearea/contents/bg.png sce_sys/livearea/contents/bg.png
   FILE ${GEN_ASSETS}/sce_sys/livearea/contents/startup.png sce_sys/livearea/contents/startup.png
   FILE sce_sys/livearea/contents/template.xml sce_sys/livearea/contents/template.xml
-  FILE ${GEN_ASSETS}/avatar.png avatar.png
+  ${VPK_EXTRA_FILES}
   FILE cacert.pem cacert.pem
 )
-add_dependencies(${PROJECT_NAME}.vpk-vpk gen_icons)
+add_dependencies(${PROJECT_NAME}.vpk-vpk gen_icons gen_avatar)

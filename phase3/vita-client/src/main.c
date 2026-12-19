@@ -633,6 +633,91 @@ static void send_user_text(const char *text) {
 }
 
 
+
+/* ------------------------------------------------ settings (00.54)
+ * In-app settings menu (long-press SELECT or tap the gear at the
+ * top-right): avatar style / pixel filter / character size / TTS /
+ * theme. Persisted to ux0:/data/muse/settings.json and reloaded at
+ * startup. Avatar style: 0 official pixel clips, 1 plush portrait
+ * (app0:/avatar.png), 2 custom image the user drops at
+ * ux0:/data/muse/avatar.png, 3 none (text only). Multiple styles
+ * ship side by side in one VPK and switch live (personal use).
+ * If the chosen style's
+ * textures are missing (e.g. built without the SDK, so no pixel
+ * clips were packaged) rendering falls back to whichever style is
+ * available instead of crashing. */
+enum avatar_style { AV_PIXEL = 0, AV_PLUSH = 1, AV_CUSTOM = 2,
+                    AV_NONE = 3 };
+static struct {
+    int avatar_style; /* enum avatar_style */
+    int smooth;       /* 0 point filter, 1 linear */
+    int size;         /* 0 large, 1 medium, 2 small */
+    int tts;          /* 1 spoken replies on */
+    int dark;         /* 0 light theme, 1 dark */
+} settings = { AV_PIXEL, 0, 0, 1, 0 };
+static int settings_open = 0;
+static int settings_sel = 0;
+#define SETTINGS_PATH "ux0:/data/muse/settings.json"
+static int settings_parse_int(const char *json, const char *key,
+                              int fallback, int lo, int hi) {
+    const char *p = strstr(json, key);
+    if (!p) return fallback;
+    p = strchr(p, ':');
+    if (!p) return fallback;
+    int v = atoi(p + 1);
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+static void settings_load(void) {
+    char *json = NULL;
+    size_t len = 0;
+    if (muse_file_read(SETTINGS_PATH, &json, &len) != 0 || !json)
+        return;
+    settings.avatar_style = settings_parse_int(
+        json, "\"avatar_style\"", settings.avatar_style, 0, 3);
+    settings.smooth = settings_parse_int(json, "\"smooth\"",
+                                         settings.smooth, 0, 1);
+    settings.size = settings_parse_int(json, "\"size\"",
+                                       settings.size, 0, 2);
+    settings.tts = settings_parse_int(json, "\"tts\"",
+                                      settings.tts, 0, 1);
+    settings.dark = settings_parse_int(json, "\"dark\"",
+                                       settings.dark, 0, 1);
+    free(json);
+}
+static void settings_save(void) {
+    char json[256];
+    int n = snprintf(json, sizeof(json),
+        "{\n  \"avatar_style\": %d,\n  \"smooth\": %d,\n"
+        "  \"size\": %d,\n  \"tts\": %d,\n  \"dark\": %d\n}\n",
+        settings.avatar_style, settings.smooth, settings.size,
+        settings.tts, settings.dark);
+    if (n > 0)
+        muse_file_write_atomic(SETTINGS_PATH, json,
+                               (size_t)(n < (int)sizeof(json)
+                                            ? n : (int)sizeof(json) - 1));
+}
+/* theme palette */
+static unsigned int col_bg_top(void) {
+    return settings.dark ? RGBA8(0x14,0x18,0x2A,0xFF)
+                         : RGBA8(0xFD,0xFE,0xFF,0xFF);
+}
+static unsigned int col_bg_bottom(void) {
+    return settings.dark ? RGBA8(0x1E,0x2A,0x44,0xFF)
+                         : RGBA8(0xD6,0xE8,0xFA,0xFF);
+}
+static unsigned int col_text(void) {
+    return settings.dark ? RGBA8(0xEC,0xF1,0xF8,0xFF)
+                         : RGBA8(0x33,0x3B,0x47,0xFF);
+}
+static unsigned int col_muted(void) {
+    return settings.dark ? RGBA8(0xA8,0xB6,0xC8,0xFF)
+                         : RGBA8(0x5A,0x6B,0x7D,0xFF);
+}
+static unsigned int col_faint(void) {
+    return settings.dark ? RGBA8(0x7E,0x8C,0xA2,0xFF)
+                         : RGBA8(0x8A,0x97,0xA8,0xFF);
+}
+
 /* ------------------------------------------------ soft UI (00.50)
  * PSP-gadget-inspired layout: near-white to pale-blue gradient,
  * lots of air, small status top-left with a coloured square, the
@@ -640,11 +725,34 @@ static void send_user_text(const char *text) {
  * left while listening/answering with text or waveform on the
  * right. Character texture: app0:/avatar.png (tools/gen_assets.py
  * flood-fills the white background of assets/hatch.jpg). */
-static vita2d_texture *avatar_tex = NULL;
-static float avatar_x = 560.0f, avatar_h = 430.0f; /* animated */
+/* Avatar: official Muse Gadget SDK character clips (boot/idle/
+ * listening/thinking/speaking/happy/error/off), rendered from the
+ * SDK's procedural renderer by tools/gen_avatar.py into PNG sprite
+ * sheets (64x64 frames, 10 per row, 25 fps) packaged as
+ * app0:/avatar/<mood>.png. The character is Meta's and not covered
+ * by the SDK licence: clips are generated locally, gitignored, and
+ * never shipped in the repo/Release. Frame counts must match
+ * tools/gen_avatar.py CLIPS. */
+enum anim_mode { ANIM_BOOT, ANIM_IDLE, ANIM_LISTEN, ANIM_THINK,
+                 ANIM_ANSWER, ANIM_SPEAK, ANIM_HAPPY, ANIM_ERROR,
+                 ANIM_OFF };
+static const struct { const char *file; int frames; } CLIPS[] = {
+    {"boot", 75}, {"idle", 150}, {"listening", 100},
+    {"thinking", 100}, {"thinking", 100}, {"speaking", 100},
+    {"happy", 75}, {"error", 75}, {"off", 50},
+};
+static vita2d_texture *clip_tex[9];
+static vita2d_texture *plush_tex = NULL;
+static vita2d_texture *custom_tex = NULL; /* ux0:/data/muse/avatar.png */
+static enum anim_mode clip_mode = ANIM_BOOT;
+static unsigned long clip_start_frame = 0;
+static float avatar_x = 600.0f, avatar_h = 440.0f;
 static unsigned long frame_no = 0;
 static float wave_hist[28];
-
+static float wave_bar_h[28], wave_bar_v[28];
+static float clampf(float v, float lo, float hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
 static unsigned int lerp_color(unsigned int a, unsigned int b, float t) {
     int r = (int)((a & 0xFF) + ((int)(b & 0xFF) - (int)(a & 0xFF)) * t);
     int g = (int)(((a >> 8) & 0xFF) +
@@ -653,39 +761,133 @@ static unsigned int lerp_color(unsigned int a, unsigned int b, float t) {
                    ((int)((b >> 16) & 0xFF) - (int)((a >> 16) & 0xFF)) * t);
     return RGBA8(r, g, bl, 0xFF);
 }
+static void draw_sparkle(float x, float y, float r, unsigned int c) {
+    vita2d_draw_line(x - r, y, x + r, y, c);
+    vita2d_draw_line(x, y - r, x, y + r, c);
+    vita2d_draw_line(x - r * 0.45f, y - r * 0.45f,
+                     x + r * 0.45f, y + r * 0.45f, c);
+    vita2d_draw_line(x - r * 0.45f, y + r * 0.45f,
+                     x + r * 0.45f, y - r * 0.45f, c);
+}
 static void draw_background(void) {
     for (int y = 0; y < 544; y += 8)
         vita2d_draw_rectangle(0, (float)y, 960, 8,
-            lerp_color(RGBA8(0xFD,0xFE,0xFF,0xFF),
-                       RGBA8(0xD6,0xE8,0xFA,0xFF), y / 544.0f));
-    /* faint hand-drawn sparkles, twinkling out of phase */
-    static const int sp[14][3] = {
+            lerp_color(col_bg_top(), col_bg_bottom(), y / 544.0f));
+    float t = frame_no / 60.0f;
+    /* drifting, twinkling sparkles in blue / pink / gold */
+    static const int sp[22][3] = {
         {90,90,10},{210,160,7},{330,80,12},{450,190,7},{120,300,8},
         {260,420,10},{420,470,7},{860,90,11},{910,240,7},{780,150,6},
-        {60,470,7},{520,90,6},{700,480,9},{380,300,6}};
-    for (int i = 0; i < 14; i++) {
+        {60,470,7},{520,90,6},{700,480,9},{380,300,6},{640,120,8},
+        {170,60,6},{880,400,9},{540,430,6},{300,240,5},{740,300,6},
+        {40,190,6},{940,120,6}};
+    for (int i = 0; i < 22; i++) {
         float tw = 0.5f + 0.5f * sinf(frame_no * 0.045f + i * 1.7f);
-        int a = 40 + (int)(110 * tw);
-        unsigned int c = RGBA8(0x9D, 0xB8, 0xE8, a);
-        float x = sp[i][0], y = sp[i][1], r = sp[i][2] * (0.7f + 0.3f * tw);
-        vita2d_draw_line(x - r, y, x + r, y, c);
-        vita2d_draw_line(x, y - r, x, y + r, c);
-        vita2d_draw_line(x - r * 0.45f, y - r * 0.45f,
-                         x + r * 0.45f, y + r * 0.45f, c);
-        vita2d_draw_line(x - r * 0.45f, y + r * 0.45f,
-                         x + r * 0.45f, y - r * 0.45f, c);
+        int a = 30 + (int)(130 * tw);
+        unsigned int c;
+        switch (i % 3) {
+        case 0: c = RGBA8(0x9D,0xB8,0xE8,a); break;
+        case 1: c = RGBA8(0xF2,0x9D,0xC0,a); break;
+        default: c = RGBA8(0xF2,0xD8,0x8A,a); break;
+        }
+        float x = sp[i][0] + sinf(t * 0.35f + i * 2.3f) * 14.0f;
+        float y = sp[i][1] + cosf(t * 0.28f + i * 1.9f) * 10.0f;
+        float r = sp[i][2] * (0.65f + 0.45f * tw);
+        draw_sparkle(x, y, r, c);
+    }
+    /* occasional big flash: one sparkle flares up every ~7 s */
+    {
+        unsigned long cycle = frame_no % 420;
+        if (cycle < 55) {
+            int i = (int)((frame_no / 420) % 22);
+            float p = cycle / 55.0f;
+            float flare = sinf(p * 3.14159f);
+            float x = sp[i][0] + sinf(t * 0.35f + i * 2.3f) * 14.0f;
+            float y = sp[i][1] + cosf(t * 0.28f + i * 1.9f) * 10.0f;
+            int a = (int)(200 * flare);
+            vita2d_draw_fill_circle(x, y, 6.0f + 26.0f * flare,
+                                    RGBA8(0xFF,0xF2,0xC8,a / 4));
+            draw_sparkle(x, y, 14.0f + 34.0f * flare,
+                         RGBA8(0xFF,0xD8,0x7A,a));
+        }
+    }
+    /* soft bubbles slowly rising */
+    for (int i = 0; i < 10; i++) {
+        float speed = 9.0f + (i % 4) * 4.0f;
+        float y = 560.0f - fmodf(t * speed + i * 137.0f, 600.0f);
+        float x = 70.0f + i * 95.0f + sinf(t * 0.6f + i * 2.0f) * 16.0f;
+        float r = 4.0f + (i % 3) * 3.0f;
+        vita2d_draw_fill_circle(x, y, r, RGBA8(0xB8,0xD8,0xF8,36));
+        vita2d_draw_fill_circle(x - r * 0.3f, y - r * 0.3f, r * 0.35f,
+                                RGBA8(0xFF,0xFF,0xFF,70));
     }
 }
-static void draw_avatar(float target_x, float target_h) {
+static int effective_avatar_style(void) {
+    if (settings.avatar_style == AV_NONE) return AV_NONE;
+    if (settings.avatar_style == AV_PIXEL) {
+        for (int i = 0; i < 9; i++)
+            if (clip_tex[i]) return AV_PIXEL;
+        if (plush_tex) return AV_PLUSH; /* built w/o SDK */
+        return custom_tex ? AV_CUSTOM : AV_NONE;
+    }
+    if (settings.avatar_style == AV_CUSTOM) {
+        if (custom_tex) return AV_CUSTOM;
+        if (plush_tex) return AV_PLUSH;
+        for (int i = 0; i < 9; i++)
+            if (clip_tex[i]) return AV_PIXEL;
+        return AV_NONE;
+    }
+    if (plush_tex) return AV_PLUSH;
+    if (custom_tex) return AV_CUSTOM;
+    for (int i = 0; i < 9; i++)
+        if (clip_tex[i]) return AV_PIXEL;
+    return AV_NONE;
+}
+static void apply_pixel_filter(void) {
+    unsigned int f = settings.smooth
+        ? SCE_GXM_TEXTURE_FILTER_LINEAR
+        : SCE_GXM_TEXTURE_FILTER_POINT;
+    for (int i = 0; i < 9; i++)
+        if (clip_tex[i])
+            vita2d_texture_set_filters(clip_tex[i], f, f);
+}
+static void draw_avatar(float target_x, float target_h,
+                        enum anim_mode mode) {
+    static const float size_factor[3] = {1.0f, 0.78f, 0.58f};
+    target_h *= size_factor[settings.size];
+    /* smooth glide between hero (centre-right) and side layouts */
     avatar_x += (target_x - avatar_x) * 0.08f;
     avatar_h += (target_h - avatar_h) * 0.08f;
-    if (!avatar_tex) return;
-    float bob = sinf(frame_no * 0.03f) * 5.0f;
-    float breathe = 1.0f + sinf(frame_no * 0.03f) * 0.008f;
-    float h = avatar_h * breathe;
-    float w = h * 429.0f / 512.0f;
-    vita2d_draw_texture_scale(avatar_tex, avatar_x - w / 2,
-                              500.0f - h + bob, w / 429.0f, h / 512.0f);
+    int style = effective_avatar_style();
+    if (style == AV_NONE) return;
+    if (style == AV_PLUSH || style == AV_CUSTOM) {
+        vita2d_texture *tex = style == AV_CUSTOM ? custom_tex
+                                                 : plush_tex;
+        float bob = sinf(frame_no * 0.045f) * 6.0f;
+        float breathe = 1.0f + sinf(frame_no * 0.03f) * 0.012f;
+        float h = avatar_h * breathe;
+        float tw = (float)vita2d_texture_get_width(tex);
+        float th = (float)vita2d_texture_get_height(tex);
+        float w = h * tw / th;
+        if (w > 560.0f) { w = 560.0f; h = w * th / tw; }
+        vita2d_draw_texture_scale(tex, avatar_x - w / 2,
+                                  502.0f - h + bob, w / tw, h / th);
+        return;
+    }
+    if (mode != clip_mode) {
+        clip_mode = mode;
+        clip_start_frame = frame_no;
+    }
+    vita2d_texture *tex = clip_tex[mode];
+    if (!tex) tex = clip_tex[ANIM_IDLE];
+    if (!tex) return;
+    unsigned long elapsed = frame_no - clip_start_frame;
+    int idx = (int)(elapsed * 25 / 60) % CLIPS[mode].frames;
+    float scale = avatar_h / 64.0f;
+    vita2d_draw_texture_part_scale(
+        tex, avatar_x - avatar_h / 2, 502.0f - avatar_h,
+        (float)(idx % 10) * 64, (float)(idx / 10) * 64,
+        64, 64, scale, scale);
 }
 static void draw_rounded_bar(float x, float y, float w, float h,
                              unsigned int c) {
@@ -694,6 +896,84 @@ static void draw_rounded_bar(float x, float y, float w, float h,
     vita2d_draw_rectangle(x, y + r, w, h - 2 * r, c);
     vita2d_draw_fill_circle(x + r, y + r, r, c);
     vita2d_draw_fill_circle(x + r, y + h - r, r, c);
+}
+
+
+/* ------------------------------------------------ settings menu */
+#define SETTINGS_ROWS 5
+static const char *settings_label(int row) {
+    static const char *labels[SETTINGS_ROWS] = {
+        "Avatar 樣式", "像素濾鏡", "角色大小", "語音回覆", "主題"};
+    return labels[row];
+}
+static const char *settings_value(int row) {
+    switch (row) {
+    case 0:
+        return settings.avatar_style == AV_PIXEL ? "官方像素" :
+               settings.avatar_style == AV_PLUSH ? "毛絨大頭照" :
+               settings.avatar_style == AV_CUSTOM ? "自訂圖片" :
+               "無角色";
+    case 1: return settings.smooth ? "平滑" : "銳利像素";
+    case 2:
+        return settings.size == 0 ? "大" :
+               settings.size == 1 ? "中" : "小";
+    case 3: return settings.tts ? "開" : "關";
+    default: return settings.dark ? "深色" : "淺色";
+    }
+}
+static void settings_cycle(int row) {
+    switch (row) {
+    case 0: settings.avatar_style = (settings.avatar_style + 1) % 4; break;
+    case 1:
+        settings.smooth = !settings.smooth;
+        apply_pixel_filter();
+        break;
+    case 2: settings.size = (settings.size + 1) % 3; break;
+    case 3: settings.tts = !settings.tts; break;
+    default: settings.dark = !settings.dark; break;
+    }
+    settings_save();
+}
+static void draw_settings_menu(vita2d_pgf *font) {
+    vita2d_draw_rectangle(0, 0, 960, 544, RGBA8(0x10,0x14,0x20,0x99));
+    float px = 280, py = 96, pw = 400, ph = 352;
+    vita2d_draw_rectangle(px, py, pw, ph,
+                          settings.dark ? RGBA8(0x22,0x2C,0x42,0xFF)
+                                        : RGBA8(0xFF,0xFF,0xFF,0xFF));
+    vita2d_pgf_draw_text(font, px + 28, py + 44, col_text(), 1.05f,
+                         "設定");
+    for (int i = 0; i < SETTINGS_ROWS; i++) {
+        float ry = py + 76 + i * 48;
+        if (i == settings_sel)
+            vita2d_draw_rectangle(px + 14, ry - 28, pw - 28, 42,
+                                  settings.dark
+                                      ? RGBA8(0x34,0x46,0x66,0xFF)
+                                      : RGBA8(0xE3,0xEE,0xFC,0xFF));
+        vita2d_pgf_draw_text(font, px + 28, ry, col_text(), 0.92f,
+                             settings_label(i));
+        const char *v = settings_value(i);
+        int w = vita2d_pgf_text_width(font, 0.92f, v);
+        vita2d_pgf_draw_text(font, px + pw - 28 - w, ry, col_muted(),
+                             0.92f, v);
+    }
+    vita2d_pgf_draw_text(font, px + 28, py + ph - 18, col_faint(),
+                         0.75f, "↑↓ 選擇  ○ 切換  × 關閉");
+}
+static void draw_gear(vita2d_pgf *font) {
+    float cx = 916, cy = 34;
+    unsigned int c = col_muted();
+    for (int i = 0; i < 8; i++) {
+        float a = i * 3.14159f / 4.0f;
+        vita2d_draw_line(cx + cosf(a) * 9, cy + sinf(a) * 9,
+                         cx + cosf(a) * 14, cy + sinf(a) * 14, c);
+    }
+    vita2d_draw_fill_circle(cx, cy, 9, c);
+    vita2d_draw_fill_circle(cx, cy, 4,
+                            settings.dark ? RGBA8(0x1E,0x2A,0x44,0xFF)
+                                          : RGBA8(0xE8,0xF1,0xFB,0xFF));
+    int w = vita2d_pgf_text_width(font, 0.75f, "設定");
+    vita2d_pgf_draw_text(font, cx - 20 - w, cy + 6, col_muted(),
+                         0.75f, "設定");
 }
 
 int main(int argc, char *argv[]) {
@@ -716,6 +996,7 @@ int main(int argc, char *argv[]) {
     sceNetCtlInit();
     muse_ensure_dir("ux0:/data");
     muse_ensure_dir("ux0:/data/muse");
+    settings_load();
 
     muse_link_config cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -723,7 +1004,7 @@ int main(int argc, char *argv[]) {
     cfg.factory = tls_factory;
     cfg.destroy = tls_destroy;
     cfg.display_name = "PS Vita";
-    cfg.version = "0.5.1";
+    cfg.version = "0.5.4";
     cfg.timeout_ms = 15000;
     g_link = muse_link_create(&cfg);
     SceUID thid = sceKernelCreateThread("muse_link", link_thread,
@@ -731,7 +1012,27 @@ int main(int argc, char *argv[]) {
     if (thid >= 0) sceKernelStartThread(thid, 0, NULL);
 
     vita2d_init();
-    avatar_tex = vita2d_load_PNG_file("app0:/avatar.png");
+    for (int i = 0; i < 9; i++) {
+        char path[64];
+        snprintf(path, sizeof(path), "app0:/avatar/%s.png",
+                 CLIPS[i].file);
+        clip_tex[i] = vita2d_load_PNG_file(path);
+        if (clip_tex[i])
+            vita2d_texture_set_filters(clip_tex[i],
+                                       SCE_GXM_TEXTURE_FILTER_POINT,
+                                       SCE_GXM_TEXTURE_FILTER_POINT);
+    }
+    plush_tex = vita2d_load_PNG_file("app0:/avatar.png");
+    if (plush_tex)
+        vita2d_texture_set_filters(plush_tex,
+                                   SCE_GXM_TEXTURE_FILTER_LINEAR,
+                                   SCE_GXM_TEXTURE_FILTER_LINEAR);
+    custom_tex = vita2d_load_PNG_file("ux0:/data/muse/avatar.png");
+    if (custom_tex)
+        vita2d_texture_set_filters(custom_tex,
+                                   SCE_GXM_TEXTURE_FILTER_LINEAR,
+                                   SCE_GXM_TEXTURE_FILTER_LINEAR);
+    apply_pixel_filter();
     vita2d_set_clear_color(RGBA8(0xE8, 0xF1, 0xFB, 0xFF));
     vita2d_system_pgf_config font_cfgs[2] = {
         {SCE_FONT_LANGUAGE_CHINESE, in_cjk_group},
@@ -772,6 +1073,7 @@ int main(int argc, char *argv[]) {
                              SCE_TOUCH_SAMPLING_STATE_START);
 
     unsigned int prev_buttons = 0;
+    int select_hold = 0;
     int touch_prev_y = -1;
     while (1) {
         SceCtrlData pad;
@@ -780,7 +1082,10 @@ int main(int argc, char *argv[]) {
         prev_buttons = pad.buttons;
         /* While the IME dialog is up it owns the screen/GXM surface;
          * exiting under it crashes the GPU driver. Close IME first. */
-        if ((pad.buttons & SCE_CTRL_START) && !ime_open) break;
+        if ((pad.buttons & SCE_CTRL_START) && !ime_open &&
+            !settings_open) break;
+        if ((pressed & SCE_CTRL_START) && settings_open)
+            settings_open = 0;
 
         /* chat events from worker */
         muse_chat_event ev;
@@ -796,8 +1101,10 @@ int main(int argc, char *argv[]) {
             } else if (ev.type == MUSE_CHAT_STATUS && ev.text[0]) {
                 snprintf(status_line, sizeof(status_line), "%s", ev.text);
             } else if (ev.type == MUSE_CHAT_AUDIO && ev.data) {
-                voice_play_mp3(ev.data, ev.data_len);
-                ev.data = NULL;
+                if (settings.tts) {
+                    voice_play_mp3(ev.data, ev.data_len);
+                    ev.data = NULL;
+                } /* else drop: spoken replies disabled */
             }
             free(ev.text);
             free(ev.data);
@@ -839,15 +1146,58 @@ int main(int argc, char *argv[]) {
                 ime_open = 0;
                 ime_last_status = -1;
             }
+        } else if (settings_open) {
+            if (pressed & SCE_CTRL_UP)
+                settings_sel = (settings_sel + SETTINGS_ROWS - 1) %
+                               SETTINGS_ROWS;
+            if (pressed & SCE_CTRL_DOWN)
+                settings_sel = (settings_sel + 1) % SETTINGS_ROWS;
+            if (pressed & (SCE_CTRL_CIRCLE | SCE_CTRL_LEFT |
+                           SCE_CTRL_RIGHT))
+                settings_cycle(settings_sel);
+            if (pressed & SCE_CTRL_CROSS) settings_open = 0;
+            /* touch: tap a row to cycle it, tap outside to close */
+            SceTouchData touch;
+            memset(&touch, 0, sizeof(touch));
+            sceTouchPeek(SCE_TOUCH_PORT_FRONT, &touch, 1);
+            if (touch.reportNum > 0 && touch_prev_y < 0) {
+                int tx = touch.report[0].x * 960 / 1920;
+                int ty = touch.report[0].y * 544 / 1088;
+                if (tx >= 280 && tx < 680 && ty >= 140 && ty < 380) {
+                    int row = (ty - 140) / 48;
+                    if (row >= 0 && row < SETTINGS_ROWS) {
+                        settings_sel = row;
+                        settings_cycle(row);
+                    }
+                } else {
+                    settings_open = 0;
+                }
+                touch_prev_y = ty;
+            } else if (touch.reportNum == 0) {
+                touch_prev_y = -1;
+            }
         } else {
+            /* SELECT: short press todo, long press (>=0.5 s)
+             * settings menu */
+            if (pad.buttons & SCE_CTRL_SELECT) {
+                select_hold++;
+                if (select_hold == 30) {
+                    settings_open = 1;
+                    settings_sel = 0;
+                }
+            } else {
+                if (select_hold > 0 && select_hold < 30)
+                    send_user_text("待辦提醒");
+                select_hold = 0;
+            }
             if (pressed & SCE_CTRL_CIRCLE) ime_start();
             /* Shortcuts; send_user_text/send_voice reject while a
              * turn is in flight, so holding/mashing cannot queue
              * duplicates. */
             if (pressed & SCE_CTRL_TRIANGLE)
                 send_user_text("今日摘要");
-            if (pressed & SCE_CTRL_SELECT)
-                send_user_text("待辦提醒");
+            /* SELECT short press = 待辦提醒; long press opens
+             * settings (handled below with select_hold). */
             if (pressed & SCE_CTRL_CROSS)
                 send_user_text("天氣如何？");
             if (pressed & SCE_CTRL_LTRIGGER)
@@ -874,10 +1224,14 @@ int main(int argc, char *argv[]) {
             memset(&touch, 0, sizeof(touch));
             sceTouchPeek(SCE_TOUCH_PORT_FRONT, &touch, 1);
             if (touch.reportNum > 0) {
+                int tx = touch.report[0].x * 960 / 1920;
                 int ty = touch.report[0].y * 544 / 1088;
                 if (touch_prev_y >= 0) {
                     scroll_px += ty - touch_prev_y;
                     if (scroll_px < 0) scroll_px = 0;
+                } else if (tx > 850 && ty < 72) {
+                    settings_open = 1; /* gear, top-right */
+                    settings_sel = 0;
                 } else if (ty > 500) {
                     ime_start();
                 }
@@ -925,11 +1279,11 @@ int main(int argc, char *argv[]) {
         }
         vita2d_draw_rectangle(28, 26, 14, 14, status_color);
         vita2d_pgf_draw_text(font, 52, 40,
-                             RGBA8(0x5A,0x6B,0x7D,0xFF), 0.85f,
+                             col_muted(), 0.85f,
                              status_label);
         if (detail[0] && st != MUSE_LINK_IDLE)
             vita2d_pgf_draw_text(font, 28, 66,
-                                 RGBA8(0x8A,0x97,0xA8,0xFF), 0.7f, detail);
+                                 col_faint(), 0.7f, detail);
         if (nfail) {
             char line[64];
             snprintf(line, sizeof(line), "self-test %d/%d",
@@ -942,25 +1296,36 @@ int main(int argc, char *argv[]) {
         int has_reply = nmsgs > 0 && !msgs[nmsgs - 1].from_user;
         int answering = waiting_reply || has_reply;
         if (voice_recording) {
-            draw_avatar(210, 340);
+            draw_avatar(210, 340, ANIM_LISTEN);
             vita2d_pgf_draw_text(font, 420, 210,
-                                 RGBA8(0x3A,0x44,0x52,0xFF), 1.15f,
+                                 col_text(), 1.15f,
                                  "Listening");
             memmove(&wave_hist[0], &wave_hist[1],
                     sizeof(float) * 27);
             wave_hist[27] = voice_level;
             for (int i = 0; i < 28; i++) {
                 float lv = wave_hist[i];
-                float bh = 14 + lv * 130;
-                if (bh < 14) bh = 14;
+                float target = 14 + lv * 140;
+                /* spring physics: bars overshoot and bounce */
+                wave_bar_v[i] += (target - wave_bar_h[i]) * 0.20f;
+                wave_bar_v[i] *= 0.70f;
+                wave_bar_h[i] += wave_bar_v[i];
+                float bh = wave_bar_h[i];
+                if (bh < 10) bh = 10;
+                if (bh > 190) bh = 190;
+                float mix = clampf((bh - 14) / 140.0f, 0.0f, 1.0f);
+                int cr = (int)(0xF2 + (0xC0 - 0xF2) * mix);
+                int cg = (int)(0x9D + (0x6F - 0x9D) * mix);
+                int cb = (int)(0x8A + (0xF0 - 0x8A) * mix);
                 draw_rounded_bar(424 + i * 18, 320 - bh / 2, 11, bh,
-                                 RGBA8(0xF2,0x8A,0x7A,0xFF));
+                                 RGBA8(cr, cg, cb, 0xFF));
             }
             vita2d_pgf_draw_text(font, 420, 400,
-                                 RGBA8(0x8A,0x97,0xA8,0xFF), 0.8f,
+                                 col_faint(), 0.8f,
                                  "放開 R 送出");
         } else if (answering) {
-            draw_avatar(185, 330);
+            draw_avatar(185, 330, play_busy ? ANIM_SPEAK :
+                        waiting_reply ? ANIM_THINK : ANIM_ANSWER);
             /* latest user question, small and grey */
             for (int i = nmsgs - 1; i >= 0; i--) {
                 if (msgs[i].from_user) {
@@ -968,13 +1333,13 @@ int main(int argc, char *argv[]) {
                     for (int j = 0; j < nl && j < 2; j++)
                         vita2d_pgf_draw_text(
                             font, 372, 96 + j * 24,
-                            RGBA8(0x8A,0x97,0xA8,0xFF), 0.8f,
+                            col_faint(), 0.8f,
                             wrap_lines[j]);
                     break;
                 }
             }
             vita2d_pgf_draw_text(font, 372, 156,
-                                 RGBA8(0x5A,0x6B,0x7D,0xFF), 0.9f,
+                                 col_muted(), 0.9f,
                                  "Muse");
             if (has_reply) {
                 int nl = wrap_text(font, 0.98f,
@@ -992,39 +1357,52 @@ int main(int argc, char *argv[]) {
                     if (ly >= top && ly <= bottom)
                         vita2d_pgf_draw_text(
                             font, 372, ly,
-                            RGBA8(0x33,0x3B,0x47,0xFF), 0.98f,
+                            col_text(), 0.98f,
                             wrap_lines[j]);
                 }
             }
+            if (waiting_reply && !play_busy)
+                /* thinking clip carries the mood */
             if (waiting_reply) {
                 int dots = (int)(frame_no / 18) % 4;
                 char line[32] = "思考中";
                 for (int i = 0; i < dots; i++)
                     strcat(line, "・");
                 vita2d_pgf_draw_text(font, 372, 470,
-                                     RGBA8(0x8A,0x97,0xA8,0xFF),
+                                     col_faint(),
                                      0.85f, line);
             }
         } else {
-            draw_avatar(600, 440);
+            draw_avatar(600, 440,
+                        play_busy ? ANIM_SPEAK :
+                        frame_no < 180 ? ANIM_BOOT :
+                        st == MUSE_LINK_IDLE ? ANIM_IDLE :
+                        st == MUSE_LINK_BACKOFF ||
+                        st == MUSE_LINK_INVALID_PAIRING ||
+                        st == MUSE_LINK_UNPAIRED_REMOTE ? ANIM_ERROR :
+                        st == MUSE_LINK_UNPAIRED ? ANIM_OFF :
+                        ANIM_THINK);
             if (st == MUSE_LINK_IDLE)
                 vita2d_pgf_draw_text(font, 64, 250,
-                                     RGBA8(0x5A,0x6B,0x7D,0xFF), 1.0f,
+                                     col_muted(), 1.0f,
                                      "嗨，我是 Muse");
             else if (st == MUSE_LINK_UNPAIRED)
                 vita2d_pgf_draw_text(font, 64, 250,
-                                     RGBA8(0x5A,0x6B,0x7D,0xFF), 0.9f,
+                                     col_muted(), 0.9f,
                                      "not paired: put pairing.json in "
                                      "ux0:/data/muse/");
         }
 
+        draw_gear(font);
+        if (settings_open) draw_settings_menu(font);
+
         /* bottom hint / status */
         {
             const char *hint = status_line[0] ? status_line
-                : "○輸入 △摘要 SELECT待辦 ×天氣 L股價 □清除 按住R說話";
+                : "○輸入 △摘要 SELECT待辦(長按設定) ×天氣 L股價 □清除 按住R說話";
             int w = vita2d_pgf_text_width(font, 0.78f, hint);
             vita2d_pgf_draw_text(font, (960 - w) / 2, 532,
-                                 RGBA8(0x8A,0x97,0xA8,0xFF), 0.78f,
+                                 col_faint(), 0.78f,
                                  hint);
         }
         vita2d_end_drawing();
@@ -1076,7 +1454,10 @@ int main(int argc, char *argv[]) {
         ime_open = 0;
     }
     vita2d_wait_rendering_done();
-    if (avatar_tex) vita2d_free_texture(avatar_tex);
+    for (int i = 0; i < 9; i++)
+        if (clip_tex[i]) vita2d_free_texture(clip_tex[i]);
+    if (plush_tex) vita2d_free_texture(plush_tex);
+    if (custom_tex) vita2d_free_texture(custom_tex);
     vita2d_free_pgf(font);
     vita2d_fini();
     sceKernelExitProcess(0);
