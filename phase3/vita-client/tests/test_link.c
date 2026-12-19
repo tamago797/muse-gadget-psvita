@@ -866,6 +866,46 @@ int main(void) {
                   strstr(srv.current_ws->tts_path,
                          "/voice/tts-stream?message_id=a1") != NULL);
         }
+        /* ---- approvals.snapshot: pending 1 -> 0 ---- */
+        {
+            const char *ap1 =
+                "{\"type\":\"event\",\"event\":\"approvals.snapshot\","
+                "\"payload\":{\"pending\":[{\"title\":\"GitHub 寫入\","
+                "\"id\":\"ap-1\"}]}}\n";
+            const char *ap0 =
+                "{\"type\":\"event\",\"event\":\"approvals.snapshot\","
+                "\"payload\":{\"pending_count\":0,\"pending\":[]}}\n";
+            server_send_chunk(srv.current_ws, srv.current_ws->chat_sub_stream_id, ap1, strlen(ap1));
+            int seen1 = 0; char ap_title[128] = "";
+            for (int i = 0; i < 10 && !seen1; i++) {
+                muse_link_step(l);
+                muse_chat_event ev;
+                while (muse_link_chat_poll(l, &ev)) {
+                    if (ev.type == MUSE_CHAT_APPROVALS &&
+                        ev.value == 1) {
+                        seen1 = 1;
+                        snprintf(ap_title, sizeof(ap_title), "%s",
+                                 ev.text);
+                    }
+                    free(ev.text); free(ev.data);
+                }
+            }
+            CHECK("approvals pending=1 + title",
+                  seen1 && strcmp(ap_title, "GitHub 寫入") == 0);
+            server_send_chunk(srv.current_ws, srv.current_ws->chat_sub_stream_id, ap0, strlen(ap0));
+            int seen0 = 0;
+            for (int i = 0; i < 10 && !seen0; i++) {
+                muse_link_step(l);
+                muse_chat_event ev;
+                while (muse_link_chat_poll(l, &ev)) {
+                    if (ev.type == MUSE_CHAT_APPROVALS &&
+                        ev.value == 0)
+                        seen0 = 1;
+                    free(ev.text); free(ev.data);
+                }
+            }
+            CHECK("approvals pending back to 0", seen0);
+        }
         {
             char logpath[512];
             snprintf(logpath, sizeof(logpath), "%s/link.log", state_dir);

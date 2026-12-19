@@ -2,14 +2,14 @@
 
 > 將 **PlayStation Vita (PS Vita)** 打造成支援 **Meta Muse AI / Muse Gadgets** 生態系的原生自製裝置（Homebrew Client），並透過 **GitHub** 進行版本管理、自動化編譯（`.vpk`）與 Release 部署的專案藍圖與實作指南。
 
-> **狀態：00.54 全功能實機驗證（2026-12-19，PCH-2000 / 3.65 Ensō）。** Vita 原生 C client（`phase3/vita-client/`）已實機打通 token refresh → fetch_vms → WSS → Noise XX → link.register → 聊天串流。UI 為 PSP 版風格：淺藍白漸層（可切深色）、大尺寸 Muse 角色、星芒閃爍、聆聽波形、LiveArea ICON 用 Muse 大頭照。功能：Vita IME 中文輸入、快捷鍵（△ 今日摘要 / SELECT 短按待辦提醒 / SELECT 長按設定 / × 天氣 / L 股價（0050 優先）/ □ 清除對話 / ○ IME）、按住 R push-to-talk 語音輸入（比照 PSP 版 Hold R to talk）、回覆 TTS 語音播放（全走 Muse 原生語音通道，無第三方 STT/TTS、無需自備 key）、START 乾淨退出。00.53 起角色可用官方 SDK avatar（手捧發光球，mood clips：boot/idle/聆聽藍/思考粉紫/說話綠）；00.54 設定選單可切 avatar 樣式（官方像素 / 毛絨大頭照 / 自訂圖片 / 無角色）、像素濾鏡、角色大小、語音開關與淺深主題。配對用 `tools/windows-pairing/`（Windows 11 BLE 配對工具）在 PC 上配對後把 `identity.json` + `pairing.json` + `sdk_token` 放到 Vita `ux0:/data/muse/`（Vita 無 BLE，無法直接與 Muse app 配對；憑證明文存放於記憶卡，請自行保管）。完整操作見下方[使用手冊（00.54）](#使用手冊0054)。
+> **狀態：00.55（00.54 全功能實機驗證；00.55 待授權通知待實機確認）（2026-12-19，PCH-2000 / 3.65 Ensō）。** Vita 原生 C client（`phase3/vita-client/`）已實機打通 token refresh → fetch_vms → WSS → Noise XX → link.register → 聊天串流。UI 為 PSP 版風格：淺藍白漸層（可切深色）、大尺寸 Muse 角色、星芒閃爍、聆聽波形、LiveArea ICON 用 Muse 大頭照。功能：Vita IME 中文輸入、快捷鍵（△ 今日摘要 / SELECT 短按待辦提醒 / SELECT 長按設定 / × 天氣 / L 股價（0050 優先）/ □ 清除對話 / ○ IME）、按住 R push-to-talk 語音輸入（比照 PSP 版 Hold R to talk）、回覆 TTS 語音播放（全走 Muse 原生語音通道，無第三方 STT/TTS、無需自備 key）、START 乾淨退出。00.53 起角色可用官方 SDK avatar（手捧發光球，mood clips：boot/idle/聆聽藍/思考粉紫/說話綠）；00.54 設定選單可切 avatar 樣式（官方像素 / 毛絨大頭照 / 自訂圖片 / 無角色）、像素濾鏡、角色大小、語音開關與淺深主題；00.55 新增待授權通知：有待授權時頂部琥珀色脈動橫幅 + 提示音（idle 沒聊天也能收到，設定可開關），但授權本身仍需在手機 app 按（SDK 無授權 API）。Host 測試 37 + 47 項全過。配對用 `tools/windows-pairing/`（Windows 11 BLE 配對工具）在 PC 上配對後把 `identity.json` + `pairing.json` + `sdk_token` 放到 Vita `ux0:/data/muse/`（Vita 無 BLE，無法直接與 Muse app 配對；憑證明文存放於記憶卡，請自行保管）。完整操作見下方[使用手冊（00.55）](#使用手冊0055)。
 >
 > **已知限制**：`phase3/vita-client/cacert.pem`（CA bundle）、`phase3/vita-client/third_party/jansson/src/dtoa.c`、`phase3/vita-client/assets/hatch.jpg`（毛絨角色/ICON 產圖原圖，`tools/gen_assets.py` 需要）三個大檔、以及 `.github/workflows/` 更新尚待從 Raspberry Pi 補推；在補推前 fresh clone 暫時無法直接 build vita-client（需自行補上 cacert/dtoa，來源見 `phase3/vita-client/README.md`；缺 hatch.jpg 時建置自動改用星芒 icon 並略過毛絨 texture，不擋 build）。官方 avatar clip 是 Meta 的角色、SDK licence 不涵蓋，不可入 repo/Release，每個人從自己的 SDK copy 產生（見使用手冊「別人如何 build」）。
 > Repository：https://github.com/tamago797/muse-gadget-psvita
 
 ---
 
-## 使用手冊（00.54）
+## 使用手冊（00.55）
 
 ### 功能總覽
 
@@ -17,6 +17,7 @@
 - **快捷鍵**：一鍵送出常用問題（今日摘要、待辦、天氣、股價）。
 - **角色**：官方像素 avatar mood 動畫（boot/idle/聆聽/思考/說話）、毛絨大頭照、自訂圖片或無角色，設定選單即時切換。
 - **連線**：Wi-Fi 直連 Muse 雲端（TLS 憑證驗證永遠開啟、Noise XX 加密會話），不需電腦或樹莓派中繼；斷線自動退避重連。
+- **待授權通知（00.55）**：有權限卡片等待授權時，畫面頂部跳琥珀色脈動橫幅「⚠ 有 N 個待授權，請在手機 app 確認」+ 第一則標題並發提示音，idle 沒聊天也能收到，授權完自動消失；授權本身仍需在手機 app 按（SDK 無授權 API，Vita 不能直接授權）。設定選單可開關（預設開）。
 
 ### 安裝（VPK）
 
@@ -80,6 +81,7 @@ Vita 沒有 BLE，無法直接與 Muse app 配對；先在有 BLE 的裝置配�
 | 角色大小 | 大 / 中 / 小 |
 | 語音回覆 | 開 / 關（關閉時不播放 TTS，文字照常） |
 | 主題 | 淺色 / 深色 |
+| 待授權通知 | 開 / 關（預設開；有待授權時橫幅 + 提示音） |
 
 自訂圖片：放一張 PNG 到 `ux0:/data/muse/avatar.png`（建議去背透明、直式），選「自訂圖片」即顯示，不需重編 VPK。所選樣式的圖檔若不存在（例如沒用 SDK 建置、沒有官方 clips，或還沒放自訂圖），app 自動 fallback 到可用樣式，不會 crash。官方只有一種像素角色（mood clips 換表情/顏色）；SDK 的 avatar 工具是把任意圖片轉成像素 pack。
 
@@ -119,7 +121,7 @@ cmake --build build-vita
 
 ## 目錄
 
-- [使用手冊（00.54）](#使用手冊0054)
+- [使用手冊（00.55）](#使用手冊0055)
 - [專案目標](#專案目標)
 - [逐步完成流程圖 (Step-by-Step Diagram)](#逐步完成流程圖-step-by-step-diagram)
 - [系統通訊與配對架構圖](#系統通訊與配對架構圖)

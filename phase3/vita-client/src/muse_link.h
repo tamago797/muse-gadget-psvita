@@ -86,7 +86,9 @@ typedef enum {
     MUSE_CHAT_DONE,       /* turn finished; text = final reply or "" */
     MUSE_CHAT_ERROR,      /* text = error detail */
     MUSE_CHAT_STATUS,     /* text = activity text, may be "" */
-    MUSE_CHAT_AUDIO       /* TTS MP3 for a voice turn; data/data_len */
+    MUSE_CHAT_AUDIO,      /* TTS MP3 for a voice turn; data/data_len */
+    MUSE_CHAT_APPROVALS   /* approvals.snapshot; value=pending count,
+                           * text = first pending title or "" */
 } muse_chat_event_type;
 
 typedef struct {
@@ -94,6 +96,7 @@ typedef struct {
     char *text;           /* malloc'd; caller frees */
     uint8_t *data;        /* AUDIO only; malloc'd; caller frees */
     size_t data_len;
+    int value;            /* APPROVALS: pending count */
 } muse_chat_event;
 
 /* Returns 0 queued, -1 busy (a turn is already in flight) or bad arg. */

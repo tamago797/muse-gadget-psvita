@@ -69,6 +69,7 @@ struct muse_link {
     int64_t chat_sub_stream_id;
     int chat_sub_open;         /* subscribe response 2xx seen */
     int chat_sub_pending;      /* subscribe request sent, awaiting status */
+    int chat_sub_attempted;    /* proactive subscribe tried this session */
     int64_t chat_post_stream_id;
     int chat_ack_seen;
     char chat_ack_user_id[160];
@@ -176,6 +177,7 @@ static void close_session(muse_link *l) {
     l->registered = 0;
     l->chat_sub_open = 0;
     l->chat_sub_pending = 0;
+    l->chat_sub_attempted = 0;
     l->chat_sub_stream_id = 0;
     l->chat_post_stream_id = 0;
     l->tts_stream_id = 0;
@@ -472,6 +474,7 @@ static void chat_queue_event(muse_link *l, muse_chat_event_type type,
         l->chat_events[idx].type = type;
         l->chat_events[idx].data = NULL;
         l->chat_events[idx].data_len = 0;
+        l->chat_events[idx].value = 0;
         l->chat_events[idx].text = strdup(text ? text : "");
         if (l->chat_events[idx].text) l->chat_ev_count++;
     }
@@ -486,10 +489,26 @@ static void chat_queue_audio(muse_link *l, uint8_t *data, size_t len) {
         l->chat_events[idx].text = strdup("");
         l->chat_events[idx].data = data;
         l->chat_events[idx].data_len = len;
+        l->chat_events[idx].value = 0;
         if (l->chat_events[idx].text) { l->chat_ev_count++; data = NULL; }
     }
     pthread_mutex_unlock(&l->lock);
     free(data);
+}
+
+static void chat_queue_approvals(muse_link *l, int count,
+                                 const char *title) {
+    pthread_mutex_lock(&l->lock);
+    if (l->chat_ev_count < 64) {
+        int idx = (l->chat_ev_head + l->chat_ev_count) % 64;
+        l->chat_events[idx].type = MUSE_CHAT_APPROVALS;
+        l->chat_events[idx].data = NULL;
+        l->chat_events[idx].data_len = 0;
+        l->chat_events[idx].value = count;
+        l->chat_events[idx].text = strdup(title ? title : "");
+        if (l->chat_events[idx].text) l->chat_ev_count++;
+    }
+    pthread_mutex_unlock(&l->lock);
 }
 
 int muse_link_send_chat(muse_link *l, const char *text) {
@@ -630,6 +649,106 @@ static void chat_remember_reply_id(muse_link *l, const char *mid) {
                  sizeof(l->chat_reply_ids[0]), "%s", mid);
 }
 
+
+/* approvals.snapshot: the SDK has no approval API (permission
+ * cards can only be answered in the phone app), but the chat
+ * stream carries this event, so surface it as a notification.
+ * The real schema is undocumented; parse defensively across the
+ * plausible shapes and never log values, only field names. */
+static int approvals_count_from(json_t *obj) {
+    static const char *count_keys[] = {
+        "pending_count", "pending", "count", "total", "num_pending"
+    };
+    static const char *array_keys[] = {
+        "pending", "approvals", "requests", "items", "pending_approvals"
+    };
+    if (!obj) return -1;
+    if (json_is_array(obj)) return (int)json_array_size(obj);
+    if (!json_is_object(obj)) return -1;
+    for (size_t i = 0; i < sizeof(array_keys) / sizeof(array_keys[0]); i++) {
+        json_t *v = json_object_get(obj, array_keys[i]);
+        if (json_is_array(v)) return (int)json_array_size(v);
+    }
+    for (size_t i = 0; i < sizeof(count_keys) / sizeof(count_keys[0]); i++) {
+        json_t *v = json_object_get(obj, count_keys[i]);
+        if (json_is_integer(v)) {
+            long long n = json_integer_value(v);
+            return n < 0 ? 0 : (n > 999 ? 999 : (int)n);
+        }
+    }
+    return -1;
+}
+static json_t *approvals_first_item(json_t *obj) {
+    static const char *array_keys[] = {
+        "pending", "approvals", "requests", "items", "pending_approvals"
+    };
+    if (json_is_array(obj))
+        return json_array_size(obj) ? json_array_get(obj, 0) : NULL;
+    if (!json_is_object(obj)) return NULL;
+    for (size_t i = 0; i < sizeof(array_keys) / sizeof(array_keys[0]); i++) {
+        json_t *v = json_object_get(obj, array_keys[i]);
+        if (json_is_array(v) && json_array_size(v))
+            return json_array_get(v, 0);
+    }
+    return NULL;
+}
+static void approvals_title_from(json_t *item, char *out, size_t cap) {
+    static const char *title_keys[] = {
+        "title", "summary", "purpose", "description", "name",
+        "action", "tool", "label"
+    };
+    out[0] = 0;
+    if (!json_is_object(item)) return;
+    for (size_t i = 0; i < sizeof(title_keys) / sizeof(title_keys[0]); i++) {
+        const char *t = json_str(item, title_keys[i]);
+        if (t && *t) {
+            /* copy truncated, control chars stripped */
+            size_t o = 0;
+            for (size_t j = 0; t[j] && o + 1 < cap && o < 120; j++)
+                if ((unsigned char)t[j] >= 0x20) out[o++] = t[j];
+            out[o] = 0;
+            return;
+        }
+    }
+}
+static void chat_handle_approvals(muse_link *l, json_t *payload) {
+    /* payload may wrap the snapshot one level deep */
+    json_t *snap = payload;
+    if (json_is_object(payload)) {
+        json_t *inner = json_object_get(payload, "snapshot");
+        if (!inner) inner = json_object_get(payload, "approvals_snapshot");
+        if (inner && (json_is_object(inner) || json_is_array(inner)))
+            snap = inner;
+    }
+    int count = approvals_count_from(snap);
+    if (count < 0) count = approvals_count_from(payload);
+    if (count < 0) count = 0;
+    char title[160];
+    approvals_title_from(approvals_first_item(snap), title, sizeof(title));
+    if (!title[0])
+        approvals_title_from(approvals_first_item(payload), title,
+                             sizeof(title));
+    /* diag: count + payload field names only, never values */
+    char diag[320];
+    int off = snprintf(diag, sizeof(diag),
+                       "chat diag approvals pending=%d keys=", count);
+    if (json_is_object(payload)) {
+        const char *key;
+        json_t *val;
+        json_object_foreach(payload, key, val) {
+            if (off < 0 || off >= (int)sizeof(diag) - 2) break;
+            int n = snprintf(diag + off, sizeof(diag) - (size_t)off,
+                             "%s,", key);
+            if (n < 0) break;
+            off += n;
+        }
+    } else if (off > 0 && off < (int)sizeof(diag)) {
+        snprintf(diag + off, sizeof(diag) - (size_t)off, "(array)");
+    }
+    chat_diag(l, diag);
+    chat_queue_approvals(l, count, title);
+}
+
 /* One NDJSON chat event ({"type":"event","event":...,"payload":{...}}).
  * Simplified MuseTurn: accept reply events for the active turn,
  * filtering explicit foreign parents once the ack is known. */
@@ -640,8 +759,19 @@ static void chat_handle_event(muse_link *l, const char *line) {
     const char *type = json_str(ev, "type");
     const char *name = json_str(ev, "event");
     json_t *payload = json_object_get(ev, "payload");
-    if (!type || strcmp(type, "event") != 0 || !name ||
-        !json_is_object(payload)) {
+    if (!type || strcmp(type, "event") != 0 || !name || !payload) {
+        json_decref(ev);
+        return;
+    }
+    /* Approvals are not tied to a chat turn: handle before the
+     * ack buffering below so they surface even when idle. */
+    if (strncmp(name, "approvals.", 10) == 0) {
+        l->chat_last_event_ms = now_ms(l);
+        chat_handle_approvals(l, payload);
+        json_decref(ev);
+        return;
+    }
+    if (!json_is_object(payload)) {
         json_decref(ev);
         return;
     }
@@ -934,7 +1064,11 @@ static int chat_start_turn(muse_link *l, char *text,
             return -1;
         }
         l->chat_sub_pending = 1;
-        /* wait briefly for subscribe status, pumping other streams */
+        l->chat_sub_attempted = 1;
+    }
+    if (!l->chat_sub_open) {
+        /* wait briefly for subscribe status, pumping other streams;
+         * also covers a proactive subscribe still in flight */
         uint64_t deadline = now_ms(l) + (uint64_t)l->cfg.timeout_ms;
         while (l->chat_sub_pending && now_ms(l) < deadline) {
             int rc = pump_once(l, 1000);
@@ -1582,6 +1716,19 @@ int muse_link_step(muse_link *l) {
     }
 
     case MUSE_LINK_IDLE: {
+        /* Open the chat subscribe stream proactively (once per
+         * session) so approvals.snapshot notifications arrive
+         * even when no chat turn is in flight. Failure is not
+         * fatal: chat_start_turn retries when sending. */
+        if (l->registered && !l->chat_sub_open &&
+            !l->chat_sub_pending && !l->chat_sub_attempted) {
+            l->chat_sub_attempted = 1;
+            if (chat_send_request(l, "/chat/subscribe", "{}",
+                                  &l->chat_sub_stream_id) == 0)
+                l->chat_sub_pending = 1;
+            else
+                l->chat_sub_stream_id = 0;
+        }
         char *outgoing = NULL;
         uint8_t *voice = NULL;
         size_t voice_len = 0;
