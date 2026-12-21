@@ -785,7 +785,13 @@ static struct {
     int tts;          /* 1 spoken replies on */
     int dark;         /* 0 light theme, 1 dark */
     int approval_notify; /* 1 banner+beep on pending approvals */
+#ifdef MUSE_CLEAN_RELEASE
+/* Clean release ships no official avatar: default to the user's
+ * own ux0:/data/muse/avatar.png (generic sparkle if absent). */
+} settings = { AV_CUSTOM, 0, 0, 1, 0, 1 };
+#else
 } settings = { AV_PIXEL, 0, 0, 1, 0, 1 };
+#endif
 static int settings_open = 0;
 static int settings_sel = 0;
 #define SETTINGS_PATH "ux0:/data/muse/settings.json"
@@ -813,6 +819,11 @@ static void settings_load(void) {
                                       settings.tts, 0, 1);
     settings.dark = settings_parse_int(json, "\"dark\"",
                                        settings.dark, 0, 1);
+#ifdef MUSE_CLEAN_RELEASE
+    if (settings.avatar_style != AV_CUSTOM &&
+        settings.avatar_style != AV_NONE)
+        settings.avatar_style = AV_CUSTOM;
+#endif
     settings.approval_notify = settings_parse_int(
         json, "\"approval_notify\"", settings.approval_notify, 0, 1);
     free(json);
@@ -993,7 +1004,24 @@ static void draw_avatar(float target_x, float target_h,
     avatar_x += (target_x - avatar_x) * 0.08f;
     avatar_h += (target_h - avatar_h) * 0.08f;
     int style = effective_avatar_style();
-    if (style == AV_NONE) return;
+    if (style == AV_NONE) {
+#ifdef MUSE_CLEAN_RELEASE
+        /* No custom image yet: generic glowing sparkle orb
+         * (not the official character) so the layout holds. */
+        if (settings.avatar_style == AV_CUSTOM) {
+            float bob = sinf(frame_no * 0.045f) * 6.0f;
+            float cy = 502.0f - avatar_h / 2 + bob;
+            float r = avatar_h * 0.30f;
+            vita2d_draw_fill_circle(avatar_x, cy, r,
+                                    RGBA8(0x8B,0x5C,0xF6,0x33));
+            vita2d_draw_fill_circle(avatar_x, cy, r * 0.62f,
+                                    RGBA8(0x8B,0x5C,0xF6,0x66));
+            draw_sparkle(avatar_x, cy, r * 0.8f,
+                         RGBA8(0xC4,0xB5,0xFD,0xFF));
+        }
+#endif
+        return;
+    }
     if (style == AV_PLUSH || style == AV_CUSTOM) {
         vita2d_texture *tex = style == AV_CUSTOM ? custom_tex
                                                  : plush_tex;
@@ -1120,10 +1148,15 @@ static const char *settings_label(int row) {
 static const char *settings_value(int row) {
     switch (row) {
     case 0:
+#ifdef MUSE_CLEAN_RELEASE
+        return settings.avatar_style == AV_CUSTOM ? "自訂圖片" :
+               "無角色";
+#else
         return settings.avatar_style == AV_PIXEL ? "官方像素" :
                settings.avatar_style == AV_PLUSH ? "毛絨大頭照" :
                settings.avatar_style == AV_CUSTOM ? "自訂圖片" :
                "無角色";
+#endif
     case 1: return settings.smooth ? "平滑" : "銳利像素";
     case 2:
         return settings.size == 0 ? "大" :
@@ -1135,7 +1168,14 @@ static const char *settings_value(int row) {
 }
 static void settings_cycle(int row) {
     switch (row) {
-    case 0: settings.avatar_style = (settings.avatar_style + 1) % 4; break;
+    case 0:
+#ifdef MUSE_CLEAN_RELEASE
+        settings.avatar_style =
+            settings.avatar_style == AV_CUSTOM ? AV_NONE : AV_CUSTOM;
+#else
+        settings.avatar_style = (settings.avatar_style + 1) % 4;
+#endif
+        break;
     case 1:
         settings.smooth = !settings.smooth;
         apply_pixel_filter();

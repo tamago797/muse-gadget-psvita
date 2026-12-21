@@ -24,6 +24,18 @@ set(VITA_TITLEID  "MUSEV0002")
 set(VITA_VERSION  "00.58")
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Os")
+
+# Clean release build for public distribution: no official pixel
+# avatar sheets and no plush portrait (hatch.jpg derivatives) -
+# both are Meta's character and outside the SDK licence. Generic
+# sparkle icons instead; the user's own ux0:/data/muse/avatar.png
+# custom style still works at runtime. Default (personal) build
+# is unchanged.
+option(MUSE_CLEAN_RELEASE "Build without official avatar assets" OFF)
+if(MUSE_CLEAN_RELEASE)
+  add_compile_definitions(MUSE_CLEAN_RELEASE=1)
+  message(STATUS "Clean release build: no official avatar assets")
+endif()
 include_directories(third_party/jansson/src)
 add_compile_definitions(HAVE_CONFIG_H)
 
@@ -81,7 +93,7 @@ vita_create_self(${PROJECT_NAME}.self ${PROJECT_NAME})
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 set(GEN_ASSETS ${CMAKE_CURRENT_BINARY_DIR}/assets)
 set(VPK_EXTRA_FILES "")
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/assets/hatch.jpg)
+if(NOT MUSE_CLEAN_RELEASE AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/assets/hatch.jpg)
   add_custom_command(
     OUTPUT ${GEN_ASSETS}/avatar.png
            ${GEN_ASSETS}/sce_sys/icon0.png
@@ -98,8 +110,10 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/assets/hatch.jpg)
 else()
   # No portrait source (fresh clone): stdlib-only sparkle icons,
   # no plush texture; the app falls back to pixel/none avatar.
-  message(WARNING "assets/hatch.jpg not found: building without "
-                  "plush avatar texture (fallback icons)")
+  if(NOT MUSE_CLEAN_RELEASE)
+    message(WARNING "assets/hatch.jpg not found: building without "
+                    "plush avatar texture (fallback icons)")
+  endif()
   add_custom_command(
     OUTPUT ${GEN_ASSETS}/sce_sys/icon0.png
            ${GEN_ASSETS}/sce_sys/livearea/contents/bg.png
@@ -125,7 +139,7 @@ if(NOT DEFINED MUSE_GADGET_SDK)
   endif()
 endif()
 set(AVATAR_CLIPS boot idle listening thinking speaking happy error off)
-if(EXISTS ${MUSE_GADGET_SDK}/esp32/avatar/muse_pixel.c)
+if(NOT MUSE_CLEAN_RELEASE AND EXISTS ${MUSE_GADGET_SDK}/esp32/avatar/muse_pixel.c)
   set(AVATAR_SHEETS "")
   foreach(clip ${AVATAR_CLIPS})
     list(APPEND AVATAR_SHEETS ${GEN_ASSETS}/avatar/${clip}.png)
@@ -145,8 +159,10 @@ else()
   # pixel clips at runtime and falls back to plush/no avatar.
   # Clone https://github.com/facebookincubator/muse-gadget-sdk and
   # set MUSE_GADGET_SDK to include the official pixel avatar.
-  message(WARNING "Muse Gadget SDK not found at ${MUSE_GADGET_SDK}: "
-                  "building without pixel avatar clips (fallback)")
+  if(NOT MUSE_CLEAN_RELEASE)
+    message(WARNING "Muse Gadget SDK not found at ${MUSE_GADGET_SDK}: "
+                    "building without pixel avatar clips (fallback)")
+  endif()
   add_custom_target(gen_avatar)
 endif()
 

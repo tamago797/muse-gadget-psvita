@@ -31,9 +31,9 @@ jobs:
           yes | vdpm install libvita2d
           yes | vdpm install mbedtls
 
-      # gen_assets.py (avatar texture + LiveArea icons) needs Pillow.
-      # No Muse Gadget SDK in CI: pixel avatar clips are skipped and
-      # the app falls back to the plush/no avatar at runtime.
+      # gen_assets.py needs Pillow for the personal build. CI uses
+      # the clean release build (below), which needs neither the
+      # Muse Gadget SDK nor hatch.jpg.
       - name: Install Python + Pillow
         run: |
           apt-get update -qq && apt-get install -y -qq python3 python3-pil || pip3 install --break-system-packages Pillow
@@ -45,11 +45,15 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release
           cmake --build build-vita --parallel
 
-      - name: Build phase3 vita-client
+      # Clean release build: no official pixel avatar sheets and
+      # no plush portrait (Meta's character, outside the SDK
+      # licence), so the artifact/Release VPK is safe to publish.
+      # Users can drop their own ux0:/data/muse/avatar.png.
+      - name: Build phase3 vita-client (clean release)
         run: |
           cmake -S phase3/vita-client -B build-vita-client \
             -DCMAKE_TOOLCHAIN_FILE="$VITASDK/share/vita.toolchain.cmake" \
-            -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_BUILD_TYPE=Release -DMUSE_CLEAN_RELEASE=ON
           cmake --build build-vita-client --parallel
           cp build-vita-client/*.vpk build-vita/
 

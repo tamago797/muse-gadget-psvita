@@ -6,10 +6,15 @@
 
 > **狀態：00.58（00.54 全功能實機驗證；00.55 待授權通知、00.56–00.58 GPU crash 防禦待實機確認）（2026-12-19，PCH-2000 / 3.65 Ensō）。** Vita 原生 C client（`phase3/vita-client/`）已實機打通 token refresh → fetch_vms → WSS → Noise XX → link.register → 聊天串流。UI 為 PSP 版風格：淺藍白漸層（可切深色）、大尺寸 Muse 角色、星芒閃爍、聆聽波形、LiveArea ICON 用 Muse 大頭照。功能：Vita IME 中文輸入、快捷鍵（△ 今日摘要 / SELECT 短按待辦提醒 / SELECT 長按設定 / × 天氣 / L 股價（0050 優先）/ □ 清除對話 / ○ IME）、按住 R push-to-talk 語音輸入（比照 PSP 版 Hold R to talk）、回覆 TTS 語音播放（全走 Muse 原生語音通道，無第三方 STT/TTS、無需自備 key）、START 乾淨退出。00.53 起角色可用官方 SDK avatar（手捧發光球，mood clips：boot/idle/聆聽藍/思考粉紫/說話綠）；00.54 設定選單可切 avatar 樣式（官方像素 / 毛絨大頭照 / 自訂圖片 / 無角色）、像素濾鏡、角色大小、語音開關與淺深主題；00.55 新增待授權通知：有待授權時頂部琥珀色脈動橫幅 + 提示音（idle 沒聊天也能收到，設定可開關），但授權本身仍需在手機 app 按（SDK 無授權 API）。Host 測試 37 + 47 項全過。配對用 `tools/windows-pairing/`（Windows 11 BLE 配對工具）在 PC 上配對後把 `identity.json` + `pairing.json` + `sdk_token` 放到 Vita `ux0:/data/muse/`（Vita 無 BLE，無法直接與 Muse app 配對；憑證明文存放於記憶卡，請自行保管）。完整操作見下方[使用手冊（00.58）](#使用手冊0058)。
 >
-> **已知限制**：官方 avatar clip 是 Meta 的角色、SDK licence 不涵蓋，不可入 repo/Release，每個人從自己的 SDK copy 產生（見使用手冊「別人如何 build」）；沒有 SDK 也能 build，app 自動 fallback 毛絨大頭照或無角色。cacert.pem / jansson dtoa.c / hatch.jpg / CI workflow 已於 2026-12-21 補推，fresh clone 可直接 build，CI 產出雙 app VPK artifact。歷史中的 *.vpk 已於 2026-12-21 以 git-filter-repo 清除（*.vpk 已 gitignore，VPK 只走 Release/CI artifact）。
+> **已知限制**：官方 avatar clip 是 Meta 的角色、SDK licence 不涵蓋，不可入 repo/Release，每個人從自己的 SDK copy 產生（見使用手冊「別人如何 build」）；沒有 SDK 也能 build，app 自動 fallback 毛絨大頭照或無角色。cacert.pem / jansson dtoa.c / hatch.jpg / CI workflow 已於 2026-12-21 補推，fresh clone 可直接 build，CI 產出雙 app VPK artifact。
 > Repository：https://github.com/tamago797/muse-gadget-psvita
 
 ---
+
+
+### Release 版（乾淨版）VPK
+
+公開 Release 附的是**乾淨版** VPK（`-DMUSE_CLEAN_RELEASE=ON`，CI 推 `v*` tag 自動產生）：不含官方像素 avatar sheets、也不含毛絨大頭照（官方角色不在 SDK 授權內），ICON/LiveArea 為通用星芒圖。功能與個人版相同，差別只在角色：預設「自訂圖片」樣式，把你自己的 PNG 放到 `ux0:/data/muse/avatar.png`（建議透明背景直式圖）就會顯示；沒放圖時顯示通用星芒光球，也可在設定選單切「無角色」。想用官方角色請照「別人如何 build」從自己的 SDK 本機 build，不要把產出再散布。
 
 ## 使用手冊（00.58）
 
@@ -112,7 +117,7 @@ cmake --build build-vita
 
 ### 已知限制
 
-- 官方 avatar clips 不可入 repo/Release（授權限制，見上）；CI 產出的 VPK 因此不含像素角色，執行時 fallback 毛絨/無角色。
+- 官方 avatar clips 不可入 repo/Release（授權限制，見上）；CI/Release 產出的是乾淨版 VPK（不含像素角色與毛絨圖，見「Release 版」）。
 - 官方 avatar clip 不可入 repo/Release（授權）；自產自用。
 - 憑證（identity/pairing/sdk_token）在 `ux0:/data/muse/` 明文存放。
 - 只支援 2.4 GHz Wi-Fi（Vita 硬體限制）；PCH-1000 無內建使用者空間與麥克風差異請自行評估，開發/驗證機為 PCH-2000。
