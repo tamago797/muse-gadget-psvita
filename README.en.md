@@ -6,7 +6,7 @@ A native homebrew client that turns a **PlayStation Vita** into a **Meta Muse Ga
 
 > **Status: 00.58** (2026-12-19, verified on a PCH-2000 running 3.65 Ensō). The native C client in `phase3/vita-client/` connects end to end on real hardware: token refresh → fetch_vms → WSS → Noise XX → link.register → streamed chat. The UI follows the PSP build's style: a soft light-blue gradient (dark theme available), a large Muse character, twinkling sparkles, a listening waveform, and a Muse portrait as the LiveArea icon. Host tests: 37 + 47, all passing.
 >
-> **Known limitations:** The official avatar clips are Meta's character and are not covered by the SDK licence, so they must not be committed to this repo or attached to a Release — everyone generates them from their own SDK copy (see "Building your own copy" below); without the SDK the app falls back to the plush portrait or no character. cacert.pem / jansson dtoa.c / hatch.jpg / the CI workflow were pushed on 2026-12-21, so a fresh clone builds directly and CI produces a dual-app VPK artifact.
+> **Known limitations:** The official avatar clips are Meta's character and are not covered by the SDK licence, so they must not be committed to this repo or attached to a Release — everyone generates them from their own SDK copy (see "Building your own copy" below); without the SDK the app falls back to the plush portrait or no character. cacert.pem / jansson dtoa.c / hatch.jpg / the CI workflow were pushed on 2026-12-21, so a fresh clone builds directly and CI produces a dual-app VPK artifact. Historical *.vpk blobs were purged with git-filter-repo on 2026-12-21 (*.vpk is gitignored; VPKs ship via Releases/CI artifacts only).
 >
 > Repository: https://github.com/tamago797/muse-gadget-psvita
 
