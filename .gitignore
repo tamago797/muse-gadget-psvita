@@ -27,6 +27,8 @@ venv/
 # Secrets & Muse credentials (NEVER commit tokens or keys)
 .env
 *.pem
+# Mozilla CA bundle for TLS verification (public roots, not a secret)
+!phase3/vita-client/cacert.pem
 *.key
 *token*
 *credentials*

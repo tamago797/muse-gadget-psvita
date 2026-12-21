@@ -23,21 +23,35 @@ jobs:
         with:
           submodules: recursive
 
-      # Phase 2 hello-world is the current buildable target.
-      # When the real app lands, point this at its directory instead.
+      # Builds phase2 hello-world and phase3 vita-client.
       - name: Install VitaSDK packages
-        # Package name is libvita2d (not vita2d). Add curl-mbedtls/mbedtls
-        # here when Phase 3 starts linking them.
-        run: yes | vdpm install libvita2d
+        # Package name is libvita2d (not vita2d). vita-client also
+        # links mbedtls; jansson is vendored in the repo.
+        run: |
+          yes | vdpm install libvita2d
+          yes | vdpm install mbedtls
 
-      - name: Configure with CMake (VitaSDK)
+      # gen_assets.py (avatar texture + LiveArea icons) needs Pillow.
+      # No Muse Gadget SDK in CI: pixel avatar clips are skipped and
+      # the app falls back to the plush/no avatar at runtime.
+      - name: Install Python + Pillow
+        run: |
+          apt-get update -qq && apt-get install -y -qq python3 python3-pil || pip3 install --break-system-packages Pillow
+
+      - name: Build phase2 hello-world
         run: |
           cmake -S phase2/hello-world -B build-vita \
             -DCMAKE_TOOLCHAIN_FILE="$VITASDK/share/vita.toolchain.cmake" \
             -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-vita --parallel
 
-      - name: Build VPK
-        run: cmake --build build-vita --parallel
+      - name: Build phase3 vita-client
+        run: |
+          cmake -S phase3/vita-client -B build-vita-client \
+            -DCMAKE_TOOLCHAIN_FILE="$VITASDK/share/vita.toolchain.cmake" \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-vita-client --parallel
+          cp build-vita-client/*.vpk build-vita/
 
       - name: Upload VPK Artifact
         uses: actions/upload-artifact@v4
