@@ -6,7 +6,7 @@ A native homebrew client that turns a **PlayStation Vita** into a **Meta Muse Ga
 
 > **Status: 00.58** (2026-12-19, verified on a PCH-2000 running 3.65 Ensō). The native C client in `phase3/vita-client/` connects end to end on real hardware: token refresh → fetch_vms → WSS → Noise XX → link.register → streamed chat. The UI follows the PSP build's style: a soft light-blue gradient (dark theme available), a large Muse character, twinkling sparkles, a listening waveform, and a Muse portrait as the LiveArea icon. Host tests: 37 + 47, all passing.
 >
-> **Known limitations:** `phase3/vita-client/cacert.pem` (CA bundle), `phase3/vita-client/third_party/jansson/src/dtoa.c`, `phase3/vita-client/assets/hatch.jpg` (source image for the plush character/icon), and the `.github/workflows/` update are still waiting to be pushed from a Raspberry Pi (large/binary files exceed the current push route). Until then a fresh clone cannot build vita-client without supplying cacert/dtoa yourself (see `phase3/vita-client/README.md`); a missing hatch.jpg only downgrades the icon and skips the plush texture. The official avatar clips are Meta's character and are not covered by the SDK licence, so they must not be committed to this repo or attached to a Release — everyone generates them from their own SDK copy (see "Building your own copy" below).
+> **Known limitations:** The official avatar clips are Meta's character and are not covered by the SDK licence, so they must not be committed to this repo or attached to a Release — everyone generates them from their own SDK copy (see "Building your own copy" below); without the SDK the app falls back to the plush portrait or no character. cacert.pem / jansson dtoa.c / hatch.jpg / the CI workflow were pushed on 2026-12-21, so a fresh clone builds directly and CI produces a dual-app VPK artifact.
 >
 > Repository: https://github.com/tamago797/muse-gadget-psvita
 
@@ -110,11 +110,11 @@ cmake --build build-vita
 # Output: build-vita/muse_gadget.vpk
 ```
 
-It also builds without the SDK: leave `MUSE_GADGET_SDK` unset (or pointing nowhere) and CMake just warns, skips the pixel clips, and still produces a VPK; at runtime the app falls back to the plush portrait or no character. Note that cacert.pem and jansson's dtoa.c are still waiting to be pushed (see limitations), so a fresh clone needs those supplied first.
+It also builds without the SDK: leave `MUSE_GADGET_SDK` unset (or pointing nowhere) and CMake just warns, skips the pixel clips, and still produces a VPK; at runtime the app falls back to the plush portrait or no character. cacert.pem, jansson's dtoa.c and hatch.jpg are in the repo, so a fresh clone builds directly.
 
 ### Known limitations
 
-- `cacert.pem`, `third_party/jansson/src/dtoa.c`, `assets/hatch.jpg`, and the `.github/workflows/` update are still to be pushed from a Raspberry Pi (large/binary files exceed the current push route); until then a fresh clone must supply cacert/dtoa itself.
+- The official avatar clips must not be committed or attached to a Release (licence, see above); CI-built VPKs therefore omit the pixel character and fall back to plush/no avatar at runtime.
 - Official avatar clips must not be committed or released (licence); generate your own for your own device.
 - Credentials (`identity.json` / `pairing.json` / `sdk_token`) are plaintext in `ux0:/data/muse/`.
 - 2.4 GHz Wi-Fi only (Vita hardware). Developed and verified on a PCH-2000; PCH-1000 differences (no built-in user storage) are untested.

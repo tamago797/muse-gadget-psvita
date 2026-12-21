@@ -61,7 +61,7 @@ cacert.pem              Mozilla CA bundle（打包進 VPK，見下）
 tools/gen_icons.py      LiveArea 圖示（8-bit indexed PNG）
 tools/gen_assets.py     毛絨角色/ICON 產圖（assets/hatch.jpg → avatar.png）
 tools/gen_avatar.py     官方 avatar mood clips 產圖（需自己的 SDK）
-assets/hatch.jpg        毛絨大頭照原圖（binary，尚待 Pi 補推）
+assets/hatch.jpg        毛絨大頭照原圖（gen_assets.py 產圖來源）
 ```
 
 分層原則：協議核心與狀態機不碰 socket/檔案系統 API，傳輸與
@@ -231,12 +231,11 @@ host 與錯誤字串，**不含** token/Authorization）。實機除錯時
 
 ## 下一步
 
-- Pi 補推 cacert.pem / dtoa.c / hatch.jpg / workflow 更新，
-  之後 fresh clone 可直接 build、CI 產雙 app artifact。
+- cacert.pem / dtoa.c / hatch.jpg / workflow 已於 2026-12-21 從 Pi 補推，fresh clone 可直接 build、CI 產雙 app artifact（已驗證綠燈）。
 - GitHub Release（手動建立，附不含官方 avatar sheets 的
   VPK 或說明自產方式）。
 
-> Note (2026-12-18): `cacert.pem` and `third_party/jansson/src/dtoa.c` exceed the Contents-API push size used while the Pi is offline; they are present in the local tree/VPK and will be pushed from the Pi on 2026-12-21. Until then a fresh clone cannot build vita-client.
+> Note (2026-12-21): `cacert.pem`, `third_party/jansson/src/dtoa.c`, `assets/hatch.jpg` and the dual-app CI workflow have been pushed from the Pi; a fresh clone builds vita-client directly and CI is green.
 
 
 WSS upgrade 非 101 時（00.24+），detail/link.log 會帶 status line、www-authenticate/retry-after/x-* headers 與 body 前 200 字元（sanitized、不含 token）；link.log 另記 vm_count、選到的 vm_id/vm_name、token 長度與 noise_host。
