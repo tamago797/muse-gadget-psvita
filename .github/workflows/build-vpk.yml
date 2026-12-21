@@ -82,3 +82,30 @@ jobs:
         with:
           files: build-vita/*.vpk
           generate_release_notes: true
+
+  update-release-notes:
+    # Applies .github/release-notes/<tag>.md to the matching
+    # GitHub Release. Runs on push to main (notes change) and on
+    # manual dispatch. The deploy key / connector cannot edit
+    # releases; the workflow GITHUB_TOKEN can.
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Apply release notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for f in .github/release-notes/v*.md; do
+            tag="$(basename "$f" .md)"
+            if gh release view "$tag" >/dev/null 2>&1; then
+              echo "Updating notes for $tag from $f"
+              gh release edit "$tag" --notes-file "$f"
+            else
+              echo "No release for $tag yet, skipping"
+            fi
+          done
