@@ -795,9 +795,9 @@ static struct {
 #ifdef MUSE_CLEAN_RELEASE
 /* Clean release ships no official avatar: default to the user's
  * own ux0:/data/muse/avatar.png (generic sparkle if absent). */
-} settings = { AV_CUSTOM, 0, 0, 1, 0, 1, 2 };
+} settings = { AV_CUSTOM, 0, 0, 1, 0, 1, 3 };
 #else
-} settings = { AV_PIXEL, 0, 0, 1, 0, 1, 2 };
+} settings = { AV_PIXEL, 0, 0, 1, 0, 1, 3 }; /* rabbit default brown-white */
 #endif
 static int settings_open = 0;
 static int settings_sel = 0;
