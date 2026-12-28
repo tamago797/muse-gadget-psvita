@@ -465,6 +465,7 @@ rabbit_color in settings.json.
 Derived from the official style: gitignored, never committed,
 excluded from MUSE_CLEAN_RELEASE.
 
+00.64: rabbit secretary now uses the grey-white fur artwork (headset + laptop, pink blush, same image as the new Muse avatar); four fur colours recoloured from the grey base, grey-white default; no longer washed out on the dark theme.
 00.63: verified rabbit textures have no forehead colour artefact (brown mask checked pixel-wise and visually); version bump rebuild.
 00.62: rabbit fur is now a Dutch-rabbit mask - colour around the eyes, cheeks, ears and crown, keeping only a narrow white nose blaze, muzzle and belly (all four colourways).
 00.61: rabbit paw fix - fur-masked paw sprites (no boxy desk/laptop ghost), right paw moved from the laptop lid to the keyboard edge, smaller typing amplitude.

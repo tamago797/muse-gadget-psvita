@@ -797,7 +797,7 @@ static struct {
  * own ux0:/data/muse/avatar.png (generic sparkle if absent). */
 } settings = { AV_CUSTOM, 0, 0, 1, 0, 1, 3 };
 #else
-} settings = { AV_PIXEL, 0, 0, 1, 0, 1, 3 }; /* rabbit default brown-white */
+} settings = { AV_PIXEL, 0, 0, 1, 0, 1, 1 }; /* rabbit default grey-white (00.64) */
 #endif
 static int settings_open = 0;
 static int settings_sel = 0;
@@ -1332,7 +1332,7 @@ static void draw_avatar(vita2d_pgf *font, float target_x,
                  * amplitude so the base paw never doubles) */
                 vita2d_draw_texture_scale(
                     rabbit_paw_tex,
-                    base_x + w * 0.16f + ph * w * 0.008f,
+                    base_x + w * 0.10f + ph * w * 0.008f,
                     base_y + h * 0.66f - lift_l * h * 0.014f,
                     pw2 / ptw, ph2 / pth);
                 /* right (mirrored) paw at the keyboard's right
@@ -1340,8 +1340,8 @@ static void draw_avatar(vita2d_pgf *font, float target_x,
                  * 00.60 placed it at x=0.42 on the lid itself */
                 vita2d_draw_texture_scale(
                     rabbit_paw_r_tex,
-                    base_x + w * 0.335f - ph * w * 0.008f,
-                    base_y + h * 0.735f - lift_r * h * 0.014f,
+                    base_x + w * 0.42f - ph * w * 0.008f,
+                    base_y + h * 0.70f - lift_r * h * 0.014f,
                     pw2 * 0.72f / ptw, ph2 * 0.72f / pth);
             }
         }
