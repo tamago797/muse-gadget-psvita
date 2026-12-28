@@ -1317,7 +1317,7 @@ static void draw_avatar(vita2d_pgf *font, float target_x,
             float rate = (mode == ANIM_THINK ||
                           mode == ANIM_ANSWER) ? 0.85f : 0.5f;
             float ph = sinf(frame_no * rate);
-            float pw2 = w * 0.28f, ph2 = h * 0.17f;
+            float pw2 = w * 0.32f, ph2 = h * 0.22f;
             float base_x = avatar_x - w / 2;
             float base_y = 502.0f - h + bob;
             float lift_l = ph > 0 ? ph : 0;
@@ -1327,18 +1327,22 @@ static void draw_avatar(vita2d_pgf *font, float target_x,
             float pth = (float)vita2d_texture_get_height(
                 rabbit_paw_tex);
             if (ptw > 0 && pth > 0) {
-                /* left paw at its original spot */
+                /* left paw aligned over the original paw on
+                 * the keyboard (00.61: fur-masked sprite, small
+                 * amplitude so the base paw never doubles) */
                 vita2d_draw_texture_scale(
                     rabbit_paw_tex,
-                    base_x + w * 0.17f + ph * w * 0.012f,
-                    base_y + h * 0.68f - lift_l * h * 0.022f,
+                    base_x + w * 0.16f + ph * w * 0.008f,
+                    base_y + h * 0.66f - lift_l * h * 0.014f,
                     pw2 / ptw, ph2 / pth);
-                /* right (mirrored) paw beside the laptop */
+                /* right (mirrored) paw at the keyboard's right
+                 * edge, mostly tucked behind the laptop lid -
+                 * 00.60 placed it at x=0.42 on the lid itself */
                 vita2d_draw_texture_scale(
                     rabbit_paw_r_tex,
-                    base_x + w * 0.42f - ph * w * 0.012f,
-                    base_y + h * 0.70f - lift_r * h * 0.022f,
-                    pw2 * 0.92f / ptw, ph2 * 0.92f / pth);
+                    base_x + w * 0.335f - ph * w * 0.008f,
+                    base_y + h * 0.735f - lift_r * h * 0.014f,
+                    pw2 * 0.72f / ptw, ph2 * 0.72f / pth);
             }
         }
         return;
@@ -1590,7 +1594,7 @@ int main(int argc, char *argv[]) {
     cfg.factory = tls_factory;
     cfg.destroy = tls_destroy;
     cfg.display_name = "PS Vita";
-    cfg.version = "0.6.0";
+    cfg.version = "0.6.1";
     cfg.timeout_ms = 15000;
     g_link = muse_link_create(&cfg);
     SceUID thid = sceKernelCreateThread("muse_link", link_thread,

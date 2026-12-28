@@ -73,49 +73,42 @@ def cut_out(src):
 # (width, height): x0, y0, x1, y1. The app overlays paw sprites
 # at this spot (left) and mirrored beside the laptop (right),
 # alternating them up/down + forward/back for a typing motion.
-PAW_BOX = (0.17, 0.68, 0.45, 0.85)
+PAW_BOX = (0.16, 0.66, 0.48, 0.88)
 
 
-def paw_sprite(char):
-    """Feathered elliptical crop of the front paw."""
+def paw_alpha(char):
+    """Alpha mask of the front paw: warm-fur pixels inside an
+    ellipse over the paw. Desk/laptop (neutral) are excluded,
+    so the sprite has no boxy background ghost (00.61; the
+    00.59/00.60 ellipse crop carried desk+laptop rectangles and
+    the mirrored paw landed on the laptop lid). Detected on the
+    original cream image - black/grey variants are not warm."""
     w, h = char.size
     box = (int(PAW_BOX[0] * w), int(PAW_BOX[1] * h),
            int(PAW_BOX[2] * w), int(PAW_BOX[3] * h))
-    paw = char.crop(box)
-    mask = Image.new("L", paw.size, 0)
-    d = ImageDraw.Draw(mask)
-    d.ellipse([2, 2, paw.width - 3, paw.height - 3], fill=255)
-    mask = mask.filter(ImageFilter.GaussianBlur(6))
-    # multiply existing alpha by the feather mask
-    alpha = paw.split()[3]
-    paw.putalpha(Image.composite(alpha, Image.new("L", paw.size, 0),
-                                 mask))
+    crop = char.crop(box)
+    pw, ph = crop.size
+    ell = Image.new("L", crop.size, 0)
+    d = ImageDraw.Draw(ell)
+    d.ellipse([pw * 0.10, ph * 0.12, pw * 0.92, ph * 0.95],
+              fill=255)
+    ell = ell.filter(ImageFilter.GaussianBlur(4))
+    px = crop.load()
+    ep = ell.load()
+    alpha = Image.new("L", crop.size, 0)
+    ap = alpha.load()
+    for y in range(ph):
+        for x in range(pw):
+            r, g, b, a = px[x, y]
+            fur = max(0.0, min(1.0, (r - b - 2) / 22.0))
+            ap[x, y] = int(a * fur * ep[x, y] / 255)
+    return alpha, box
+
+
+def paw_sprite(tinted, alpha, box):
+    paw = tinted.crop(box).copy()
+    paw.putalpha(alpha)
     return paw
-
-
-def erase_paw(char):
-    """Fill the paw ellipse in the base image with a blurred
-    cream patch so the moving paw sprite does not double."""
-    w, h = char.size
-    box = (int(0.19 * w), int(0.70 * h),
-           int(0.43 * w), int(0.845 * h))
-    patch = char.crop(box).filter(ImageFilter.GaussianBlur(18))
-    # tint toward cream fur / desk white gradient
-    grad = Image.new("RGB", patch.size)
-    gd = ImageDraw.Draw(grad)
-    for y in range(patch.height):
-        t = y / max(1, patch.height - 1)
-        gd.line([(0, y), (patch.width, y)],
-                fill=(int(238 - 10 * t), int(224 - 6 * t),
-                      int(205 + 35 * t)))
-    patch = Image.blend(patch.convert("RGB"), grad, 0.55)
-    mask = Image.new("L", patch.size, 0)
-    d = ImageDraw.Draw(mask)
-    d.ellipse([0, 0, patch.width - 1, patch.height - 1], fill=255)
-    mask = mask.filter(ImageFilter.GaussianBlur(8))
-    base = char.copy()
-    base.paste(patch, (box[0], box[1]), mask)
-    return base
 
 
 # Dutch-rabbit fur colour variants (00.59): black-white,
@@ -206,14 +199,17 @@ def main():
     char = cut_out(src)
     char.thumbnail((384, 384), Image.LANCZOS)  # 00.60: smaller texture, display height <=440
     os.makedirs(out_dir, exist_ok=True)
-    base = erase_paw(char)
     # Paw sprites are cropped from the recoloured full image so
     # they match each fur variant. rabbit.png/paw names are kept
     # as the orange-white default for compatibility.
     for key, base_col in FUR_VARIANTS.items():
         tinted = recolor(char, base_col)
-        tinted_base = erase_paw(tinted)
-        paw = paw_sprite(tinted)
+        # 00.61: keep the original paw in the base (no erase
+        # patch); the fur-masked sprite overlays it aligned and
+        # moves only a few px, so no ghost/double paw shows.
+        tinted_base = tinted
+        alpha, box = paw_alpha(char)
+        paw = paw_sprite(tinted, alpha, box)
         files = [(f"rabbit_{key}.png", tinted_base),
                  (f"rabbit_paw_{key}.png", paw),
                  (f"rabbit_paw_r_{key}.png",
