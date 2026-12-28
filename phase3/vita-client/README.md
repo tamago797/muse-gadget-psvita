@@ -465,6 +465,7 @@ rabbit_color in settings.json.
 Derived from the official style: gitignored, never committed,
 excluded from MUSE_CLEAN_RELEASE.
 
+00.65: avatar presence follows server work state - idle /chat/subscribe agent.status activity_code / task.status (phone and scheduled work included, thread events ignored) drives every avatar style: working = fast typing + thought bubble + badge, done = floating hearts ~3 s, pending approval = amber badge (banner kept), error/backoff/unpaired = grey tint + badge, listening = headset glow, speaking = bigger bob, idle = slow breathing. Priority: approval > error > listening/speaking > working > hearts > idle.
 00.64: rabbit secretary now uses the grey-white fur artwork (headset + laptop, pink blush, same image as the new Muse avatar); four fur colours recoloured from the grey base, grey-white default; no longer washed out on the dark theme.
 00.63: verified rabbit textures have no forehead colour artefact (brown mask checked pixel-wise and visually); version bump rebuild.
 00.62: rabbit fur is now a Dutch-rabbit mask - colour around the eyes, cheeks, ears and crown, keeping only a narrow white nose blaze, muzzle and belly (all four colourways).

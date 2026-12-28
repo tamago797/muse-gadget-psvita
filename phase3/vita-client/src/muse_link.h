@@ -87,9 +87,23 @@ typedef enum {
     MUSE_CHAT_ERROR,      /* text = error detail */
     MUSE_CHAT_STATUS,     /* text = activity text, may be "" */
     MUSE_CHAT_AUDIO,      /* TTS MP3 for a voice turn; data/data_len */
-    MUSE_CHAT_APPROVALS   /* approvals.snapshot; value=pending count,
+    MUSE_CHAT_APPROVALS,  /* approvals.snapshot; value=pending count,
                            * text = first pending title or "" */
+    MUSE_CHAT_PRESENCE    /* agent/task status (00.65); value =
+                           * muse_presence, text = activity_text */
 } muse_chat_event_type;
+
+/* Server presence from agent.status activity_code (official SDK
+ * esp32 face: online/needs_approval/out_of_credits/anything else =
+ * busy; is_thread events ignored) plus legacy status/task.status. */
+typedef enum {
+    MUSE_PRESENCE_IDLE = 0,
+    MUSE_PRESENCE_BUSY,
+    MUSE_PRESENCE_APPROVAL,
+    MUSE_PRESENCE_NO_CREDITS,
+    MUSE_PRESENCE_DONE,
+    MUSE_PRESENCE_ERROR
+} muse_presence;
 
 typedef struct {
     muse_chat_event_type type;

@@ -915,6 +915,56 @@ int main(void) {
             }
             CHECK("approvals pending back to 0", seen0);
         }
+        /* ---- presence (00.65): idle agent/task status ---- */
+        {
+            const char *seq =
+                "{\"type\":\"event\",\"event\":\"agent.status\","
+                "\"payload\":{\"activity_code\":\"working\","
+                "\"activity_text\":\"Searching weather\","
+                "\"is_thread\":false}}\n"
+                "{\"type\":\"event\",\"event\":\"agent.status\","
+                "\"payload\":{\"activity_code\":\"working\","
+                "\"activity_text\":\"Side chat\",\"is_thread\":true}}\n"
+                "{\"type\":\"event\",\"event\":\"agent.status\","
+                "\"payload\":{\"activity_code\":\"needs_approval\","
+                "\"activity_text\":\"Needs approval\"}}\n"
+                "{\"type\":\"event\",\"event\":\"agent.status\","
+                "\"payload\":{\"activity_code\":\"online\","
+                "\"activity_text\":\"online\",\"is_thread\":false}}\n"
+                "{\"type\":\"event\",\"event\":\"task.status\","
+                "\"payload\":{\"status\":\"running\"}}\n"
+                "{\"type\":\"event\",\"event\":\"task.status\","
+                "\"payload\":{\"status\":\"completed\"}}\n"
+                "{\"type\":\"event\",\"event\":\"agent.status\","
+                "\"payload\":{\"activity_code\":\"out_of_credits\"}}\n";
+            server_send_chunk(srv.current_ws,
+                              srv.current_ws->chat_sub_stream_id,
+                              seq, strlen(seq));
+            int vals[8], nv = 0;
+            char first_text[128] = "";
+            for (int i = 0; i < 10 && nv < 6; i++) {
+                muse_link_step(l);
+                muse_chat_event ev;
+                while (muse_link_chat_poll(l, &ev)) {
+                    if (ev.type == MUSE_CHAT_PRESENCE && nv < 8) {
+                        if (nv == 0)
+                            snprintf(first_text, sizeof(first_text),
+                                     "%s", ev.text);
+                        vals[nv++] = ev.value;
+                    }
+                    free(ev.text); free(ev.data);
+                }
+            }
+            CHECK("presence busy/approval/idle/busy/done/credits",
+                  nv == 6 &&
+                  vals[0] == MUSE_PRESENCE_BUSY &&
+                  vals[1] == MUSE_PRESENCE_APPROVAL &&
+                  vals[2] == MUSE_PRESENCE_IDLE &&
+                  vals[3] == MUSE_PRESENCE_BUSY &&
+                  vals[4] == MUSE_PRESENCE_DONE &&
+                  vals[5] == MUSE_PRESENCE_NO_CREDITS &&
+                  strcmp(first_text, "Searching weather") == 0);
+        }
         {
             char logpath[512];
             snprintf(logpath, sizeof(logpath), "%s/link.log", state_dir);
@@ -926,6 +976,8 @@ int main(void) {
                 strstr(log, "event=delta.text_append") &&
                 strstr(log, "match=yes") &&
                 strstr(log, "chat diag done") &&
+                strstr(log, "chat diag presence") &&
+                !strstr(log, "Searching weather") &&
                 !strstr(log, "你好");
             CHECK("link.log chat diag (no chat content)", log_ok);
             free(log);

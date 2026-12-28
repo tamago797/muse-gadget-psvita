@@ -70,6 +70,7 @@ struct muse_link {
     int chat_sub_open;         /* subscribe response 2xx seen */
     int chat_sub_pending;      /* subscribe request sent, awaiting status */
     int chat_sub_attempted;    /* proactive subscribe tried this session */
+    int chat_presence_last;    /* last queued muse_presence, -1 none */
     int64_t chat_post_stream_id;
     int chat_ack_seen;
     char chat_ack_user_id[160];
@@ -178,6 +179,7 @@ static void close_session(muse_link *l) {
     l->chat_sub_open = 0;
     l->chat_sub_pending = 0;
     l->chat_sub_attempted = 0;
+    l->chat_presence_last = -1;
     l->chat_sub_stream_id = 0;
     l->chat_post_stream_id = 0;
     l->tts_stream_id = 0;
@@ -526,6 +528,91 @@ static void chat_queue_approvals(muse_link *l, int count,
     pthread_mutex_unlock(&l->lock);
 }
 
+
+static const char *json_str(json_t *obj, const char *key);
+static void chat_queue_presence(muse_link *l, int presence,
+                                const char *text) {
+    if (presence == l->chat_presence_last &&
+        presence != MUSE_PRESENCE_DONE) return; /* dedupe */
+    l->chat_presence_last = presence;
+    pthread_mutex_lock(&l->lock);
+    if (l->chat_ev_count < 64) {
+        int idx = (l->chat_ev_head + l->chat_ev_count) % 64;
+        l->chat_events[idx].type = MUSE_CHAT_PRESENCE;
+        l->chat_events[idx].data = NULL;
+        l->chat_events[idx].data_len = 0;
+        l->chat_events[idx].value = presence;
+        l->chat_events[idx].text = strdup(text ? text : "");
+        if (l->chat_events[idx].text) l->chat_ev_count++;
+    }
+    pthread_mutex_unlock(&l->lock);
+}
+
+static int status_word_ok(const char *s) {
+    if (!s || !*s || strlen(s) > 31) return 0;
+    for (; *s; s++)
+        if (!((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z') ||
+              (*s >= '0' && *s <= '9') || *s == '_' || *s == '-'))
+            return 0;
+    return 1;
+}
+
+/* agent.status / task.status -> presence (00.65). Runs before the
+ * ack buffering so idle subscribe events (phone/scheduled work)
+ * reach the UI; the turn logic below still sees the event.
+ * Log: event name + status word only, never activity text. */
+static void chat_handle_presence(muse_link *l, const char *name,
+                                 json_t *payload) {
+    json_t *th = json_object_get(payload, "is_thread");
+    if (json_is_true(th)) return; /* main chat only (SDK face) */
+    const char *code = json_str(payload, "activity_code");
+    const char *status = json_str(payload, "status");
+    const char *activity = json_str(payload, "activity_text");
+    int presence = -1;
+    if (strcmp(name, "agent.status") == 0 && code && *code) {
+        if (strcmp(code, "online") == 0 || strcmp(code, "idle") == 0)
+            presence = MUSE_PRESENCE_IDLE;
+        else if (strcmp(code, "needs_approval") == 0)
+            presence = MUSE_PRESENCE_APPROVAL;
+        else if (strcmp(code, "out_of_credits") == 0)
+            presence = MUSE_PRESENCE_NO_CREDITS;
+        else presence = MUSE_PRESENCE_BUSY; /* working/responding/... */
+    } else if (status && *status) {
+        int task = strcmp(name, "task.status") == 0;
+        if (strcmp(status, "running") == 0 ||
+            strcmp(status, "working") == 0 ||
+            strcmp(status, "thinking") == 0 ||
+            strcmp(status, "responding") == 0 ||
+            strcmp(status, "pending") == 0 ||
+            strcmp(status, "queued") == 0)
+            presence = MUSE_PRESENCE_BUSY;
+        else if (strcmp(status, "completed") == 0 ||
+                 strcmp(status, "done") == 0 ||
+                 strcmp(status, "succeeded") == 0)
+            presence = task ? MUSE_PRESENCE_DONE : MUSE_PRESENCE_IDLE;
+        else if (strcmp(status, "failed") == 0 ||
+                 strcmp(status, "errored") == 0 ||
+                 strcmp(status, "error") == 0)
+            presence = MUSE_PRESENCE_ERROR;
+        else if (strcmp(status, "cancelled") == 0 ||
+                 strcmp(status, "canceled") == 0 ||
+                 strcmp(status, "idle") == 0 ||
+                 strcmp(status, "online") == 0)
+            presence = MUSE_PRESENCE_IDLE;
+    }
+    if (presence < 0) return;
+    {
+        char diag[128];
+        const char *word = code && *code ? code : status;
+        snprintf(diag, sizeof(diag), "chat diag presence event=%s %s=%s -> %d",
+                 name, code && *code ? "activity_code" : "status",
+                 status_word_ok(word) ? word : "?", presence);
+        if (presence != l->chat_presence_last)
+            link_log(l, l->state, diag);
+    }
+    chat_queue_presence(l, presence, activity ? activity : "");
+}
+
 int muse_link_send_chat(muse_link *l, const char *text) {
     if (!l || !text || !*text || strlen(text) > 8000) return -1;
     pthread_mutex_lock(&l->lock);
@@ -823,6 +910,9 @@ static void chat_handle_event(muse_link *l, const char *line) {
         json_decref(ev);
         return;
     }
+    if (strcmp(name, "agent.status") == 0 ||
+        strcmp(name, "task.status") == 0)
+        chat_handle_presence(l, name, payload);
     l->chat_last_event_ms = now_ms(l);
     {
         char diag[320];

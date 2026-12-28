@@ -1261,6 +1261,142 @@ static void draw_dot_tree(vita2d_pgf *font, float cx, float bottom,
     }
     draw_bethlehem(cx, py + h * 0.075f, h * 0.064f, tree_angle);
 }
+
+/* ------------------------------------ server presence (00.65)
+ * agent.status activity_code / task.status from the idle
+ * /chat/subscribe stream (phone + scheduled work included)
+ * drives every avatar style. Priority: approval > error >
+ * listening/speaking > working > done-hearts > idle. */
+static int approvals_pending; /* tentative; defined below */
+static int server_presence = 0; /* muse_presence */
+static char presence_text[128] = "";
+static unsigned long hearts_until = 0;
+enum ui_mood { UI_IDLE, UI_BUSY, UI_APPROVAL, UI_ERROR,
+               UI_LISTEN, UI_SPEAK, UI_HAPPY };
+static enum ui_mood ui_mood = UI_IDLE;
+static char ui_badge[96] = "";
+static unsigned int ui_badge_color = 0;
+
+static void presence_on_event(int presence, const char *text) {
+    int was_busy = server_presence == MUSE_PRESENCE_BUSY;
+    server_presence = presence;
+    copy_sanitized(presence_text, sizeof(presence_text),
+                   text ? text : "");
+    if ((presence == MUSE_PRESENCE_DONE ||
+         (presence == MUSE_PRESENCE_IDLE && was_busy)) &&
+        !waiting_reply)
+        hearts_until = frame_no + 180; /* ~3 s */
+    if (presence == MUSE_PRESENCE_BUSY) hearts_until = 0;
+}
+
+/* Compute mood + badge once per frame; returns anim mode. */
+static enum anim_mode compute_ui_mood(muse_link_state st) {
+    ui_badge[0] = 0;
+    if (approvals_pending > 0 ||
+        server_presence == MUSE_PRESENCE_APPROVAL) {
+        ui_mood = UI_APPROVAL;
+        if (approvals_pending > 0)
+            snprintf(ui_badge, sizeof(ui_badge), "待授權 %d",
+                     approvals_pending);
+        else
+            snprintf(ui_badge, sizeof(ui_badge), "待授權");
+        ui_badge_color = RGBA8(0xB4, 0x53, 0x09, 0xFF);
+        return ANIM_THINK;
+    }
+    if (st == MUSE_LINK_BACKOFF ||
+        st == MUSE_LINK_INVALID_PAIRING ||
+        st == MUSE_LINK_UNPAIRED_REMOTE ||
+        st == MUSE_LINK_UNPAIRED ||
+        server_presence == MUSE_PRESENCE_NO_CREDITS ||
+        server_presence == MUSE_PRESENCE_ERROR) {
+        ui_mood = UI_ERROR;
+        snprintf(ui_badge, sizeof(ui_badge), "%s",
+                 st == MUSE_LINK_UNPAIRED ? "未配對" :
+                 server_presence == MUSE_PRESENCE_NO_CREDITS
+                     ? "額度不足" : "連線中/錯誤");
+        ui_badge_color = RGBA8(0x6B, 0x72, 0x80, 0xFF);
+        return st == MUSE_LINK_UNPAIRED ? ANIM_OFF : ANIM_ERROR;
+    }
+    if (st != MUSE_LINK_IDLE) { /* connecting states */
+        ui_mood = UI_BUSY;
+        snprintf(ui_badge, sizeof(ui_badge), "連線中");
+        ui_badge_color = RGBA8(0x4A, 0x90, 0xD9, 0xFF);
+        return ANIM_THINK;
+    }
+    if (voice_recording) { ui_mood = UI_LISTEN; return ANIM_LISTEN; }
+    if (play_busy) { ui_mood = UI_SPEAK; return ANIM_SPEAK; }
+    if (waiting_reply || server_presence == MUSE_PRESENCE_BUSY) {
+        ui_mood = UI_BUSY;
+        snprintf(ui_badge, sizeof(ui_badge), "工作中");
+        ui_badge_color = RGBA8(0x8B, 0x5C, 0xF6, 0xFF);
+        return waiting_reply ? ANIM_THINK : ANIM_ANSWER;
+    }
+    if (frame_no < hearts_until) {
+        ui_mood = UI_HAPPY;
+        return ANIM_HAPPY;
+    }
+    ui_mood = UI_IDLE;
+    return frame_no < 180 ? ANIM_BOOT : ANIM_IDLE;
+}
+
+static void draw_heart(float x, float y, float s, unsigned int c) {
+    vita2d_draw_fill_circle(x - s * 0.32f, y, s * 0.36f, c);
+    vita2d_draw_fill_circle(x + s * 0.32f, y, s * 0.36f, c);
+    for (int i = 0; i < 4; i++) {
+        float w = s * (1.25f - i * 0.30f);
+        vita2d_draw_rectangle(x - w / 2, y + i * s * 0.26f, w,
+                              s * 0.28f, c);
+    }
+}
+
+/* Badge + thought bubble / hearts above the avatar. Few
+ * primitives, badge text width cached (00.58 GPU lesson). */
+static void draw_presence_overlay(vita2d_pgf *font) {
+    float top = 502.0f - avatar_h;
+    if (top < 56.0f) top = 56.0f;
+    if (ui_mood == UI_BUSY) {
+        float bx = avatar_x + avatar_h * 0.30f, by = top + 6;
+        unsigned int c = RGBA8(0xFF, 0xFF, 0xFF, 0xE6);
+        vita2d_draw_fill_circle(bx - 34, by + 26, 7, c);
+        vita2d_draw_fill_circle(bx - 18, by + 12, 11, c);
+        vita2d_draw_fill_circle(bx + 8, by, 24, c);
+        int dots = 1 + (int)(frame_no / 18) % 3;
+        char d[8] = "";
+        for (int i = 0; i < dots; i++) strcat(d, ".");
+        vita2d_pgf_draw_text(font, bx - 2, by + 8,
+                             RGBA8(0x37, 0x47, 0x4F, 0xFF), 1.0f, d);
+    } else if (ui_mood == UI_HAPPY) {
+        for (int i = 0; i < 5; i++) {
+            float ph = fmodf(frame_no * 0.9f + i * 37.0f, 180.0f);
+            float x = avatar_x - 90 + i * 45 +
+                      sinf(frame_no * 0.06f + i * 1.9f) * 8;
+            float y = top + 70 - ph * 0.45f;
+            int a = 255 - (int)(ph * 1.2f);
+            if (a < 0) a = 0;
+            draw_heart(x, y, 15.0f,
+                       RGBA8(0xF4, 0x72, 0xB6, a));
+        }
+    }
+    if (!ui_badge[0]) return;
+    static char cached[96] = "";
+    static int cached_w = 0;
+    if (strcmp(cached, ui_badge) != 0) {
+        snprintf(cached, sizeof(cached), "%s", ui_badge);
+        cached_w = vita2d_pgf_text_width(font, 0.82f, ui_badge);
+    }
+    float bw = cached_w + 28, bh = 34;
+    float bx = avatar_x - bw / 2, by = 502.0f - bh - 2;
+    if (bx < 8) bx = 8;
+    if (bx + bw > 952) bx = 952 - bw;
+    vita2d_draw_rectangle(bx, by, bw, bh, ui_badge_color);
+    vita2d_draw_fill_circle(bx, by + bh / 2, bh / 2, ui_badge_color);
+    vita2d_draw_fill_circle(bx + bw, by + bh / 2, bh / 2,
+                            ui_badge_color);
+    vita2d_pgf_draw_text(font, bx + 14, by + 24,
+                         RGBA8(0xFF, 0xFF, 0xFF, 0xFF), 0.82f,
+                         ui_badge);
+}
+
 static void draw_avatar(vita2d_pgf *font, float target_x,
                         float target_h, enum anim_mode mode) {
     static const float size_factor[3] = {1.0f, 0.78f, 0.58f};
@@ -1271,6 +1407,7 @@ static void draw_avatar(vita2d_pgf *font, float target_x,
     int style = effective_avatar_style();
     if (style == AV_TREE) {
         draw_dot_tree(font, avatar_x, 502.0f, avatar_h, mode);
+        draw_presence_overlay(font);
         return;
     }
     if (style == AV_NONE) {
@@ -1289,6 +1426,7 @@ static void draw_avatar(vita2d_pgf *font, float target_x,
                          RGBA8(0xC4,0xB5,0xFD,0xFF));
         }
 #endif
+        draw_presence_overlay(font);
         return;
     }
     if (style == AV_PLUSH || style == AV_CUSTOM ||
@@ -1297,7 +1435,8 @@ static void draw_avatar(vita2d_pgf *font, float target_x,
                               : style == AV_RABBIT
                                     ? rabbit_tex
                                                    : plush_tex;
-        float bob = sinf(frame_no * 0.045f) * 6.0f;
+        float bob_amp = ui_mood == UI_SPEAK ? 14.0f : 6.0f;
+        float bob = sinf(frame_no * 0.045f) * bob_amp;
         float breathe = 1.0f + sinf(frame_no * 0.03f) * 0.012f;
         float h = avatar_h * breathe;
         float tw = (float)vita2d_texture_get_width(tex);
@@ -1305,8 +1444,18 @@ static void draw_avatar(vita2d_pgf *font, float target_x,
         if (tw <= 0 || th <= 0) return;
         float w = h * tw / th;
         if (w > 560.0f) { w = 560.0f; h = w * th / tw; }
-        vita2d_draw_texture_scale(tex, avatar_x - w / 2,
-                                  502.0f - h + bob, w / tw, h / th);
+        unsigned int tint = ui_mood == UI_ERROR
+            ? RGBA8(0x8A, 0x8A, 0x8A, 0xFF)
+            : RGBA8(0xFF, 0xFF, 0xFF, 0xFF);
+        if (ui_mood == UI_LISTEN) { /* headset glow */
+            float gr = h * 0.34f *
+                (1.0f + 0.05f * sinf(frame_no * 0.25f));
+            vita2d_draw_fill_circle(avatar_x, 502.0f - h * 0.72f + bob,
+                                    gr, RGBA8(0x4A, 0x90, 0xD9, 0x33));
+        }
+        vita2d_draw_texture_tint_scale(tex, avatar_x - w / 2,
+                                  502.0f - h + bob, w / tw, h / th,
+                                  tint);
         if (style == AV_RABBIT &&
             rabbit_paw_tex &&
             rabbit_paw_r_tex) {
@@ -1314,9 +1463,11 @@ static void draw_avatar(vita2d_pgf *font, float target_x,
              * tools/gen_rabbit.py, base paw erased) alternate
              * up/down and forward/back over the keyboard.
              * Faster while thinking/answering. */
-            float rate = (mode == ANIM_THINK ||
-                          mode == ANIM_ANSWER) ? 0.85f : 0.5f;
-            float ph = sinf(frame_no * rate);
+            float rate = ui_mood == UI_BUSY ? 0.85f :
+                         ui_mood == UI_APPROVAL ? 0.25f :
+                         ui_mood == UI_ERROR ? 0.15f : 0.5f;
+            float ph = ui_mood == UI_HAPPY
+                ? 0.0f : sinf(frame_no * rate);
             float pw2 = w * 0.32f, ph2 = h * 0.22f;
             float base_x = avatar_x - w / 2;
             float base_y = 502.0f - h + bob;
@@ -1330,21 +1481,22 @@ static void draw_avatar(vita2d_pgf *font, float target_x,
                 /* left paw aligned over the original paw on
                  * the keyboard (00.61: fur-masked sprite, small
                  * amplitude so the base paw never doubles) */
-                vita2d_draw_texture_scale(
+                vita2d_draw_texture_tint_scale(
                     rabbit_paw_tex,
                     base_x + w * 0.10f + ph * w * 0.008f,
                     base_y + h * 0.66f - lift_l * h * 0.014f,
-                    pw2 / ptw, ph2 / pth);
+                    pw2 / ptw, ph2 / pth, tint);
                 /* right (mirrored) paw at the keyboard's right
                  * edge, mostly tucked behind the laptop lid -
                  * 00.60 placed it at x=0.42 on the lid itself */
-                vita2d_draw_texture_scale(
+                vita2d_draw_texture_tint_scale(
                     rabbit_paw_r_tex,
                     base_x + w * 0.42f - ph * w * 0.008f,
                     base_y + h * 0.70f - lift_r * h * 0.014f,
-                    pw2 * 0.72f / ptw, ph2 * 0.72f / pth);
+                    pw2 * 0.72f / ptw, ph2 * 0.72f / pth, tint);
             }
         }
+        draw_presence_overlay(font);
         return;
     }
     if (mode != clip_mode) {
@@ -1358,10 +1510,13 @@ static void draw_avatar(vita2d_pgf *font, float target_x,
     int idx = (int)(elapsed * 25 / 60) % CLIPS[mode].frames;
     if (idx < 0) idx = 0;
     float scale = avatar_h / 64.0f;
-    vita2d_draw_texture_part_scale(
+    vita2d_draw_texture_tint_part_scale(
         tex, avatar_x - avatar_h / 2, 502.0f - avatar_h,
         (float)(idx % 10) * 64, (float)(idx / 10) * 64,
-        64, 64, scale, scale);
+        64, 64, scale, scale,
+        ui_mood == UI_ERROR ? RGBA8(0x8A, 0x8A, 0x8A, 0xFF)
+                            : RGBA8(0xFF, 0xFF, 0xFF, 0xFF));
+    draw_presence_overlay(font);
 }
 static void draw_rounded_bar(float x, float y, float w, float h,
                              unsigned int c) {
@@ -1690,6 +1845,7 @@ int main(int argc, char *argv[]) {
             else if (ev.type == MUSE_CHAT_DONE) {
                 set_reply_final(ev.text);
                 waiting_reply = 0;
+                hearts_until = frame_no + 180;
             } else if (ev.type == MUSE_CHAT_ERROR) {
                 snprintf(status_line, sizeof(status_line), "error: %s",
                          ev.text);
@@ -1703,6 +1859,8 @@ int main(int argc, char *argv[]) {
                 approvals_pending = ev.value;
                 copy_sanitized(approvals_title,
                                sizeof(approvals_title), ev.text);
+            } else if (ev.type == MUSE_CHAT_PRESENCE) {
+                presence_on_event(ev.value, ev.text);
             } else if (ev.type == MUSE_CHAT_AUDIO && ev.data) {
                 if (settings.tts) {
                     voice_play_mp3(ev.data, ev.data_len);
@@ -1897,10 +2055,11 @@ int main(int argc, char *argv[]) {
         }
 
         /* mode: listening / answering / idle hero */
+        enum anim_mode eff_mode = compute_ui_mood(st);
         int has_reply = nmsgs > 0 && !msgs[nmsgs - 1].from_user;
         int answering = waiting_reply || has_reply;
         if (voice_recording) {
-            draw_avatar(font, 210, 340, ANIM_LISTEN);
+            draw_avatar(font, 210, 340, eff_mode);
             vita2d_pgf_draw_text(font, 420, 210,
                                  col_text(), 1.15f,
                                  "Listening");
@@ -1928,8 +2087,7 @@ int main(int argc, char *argv[]) {
                                  col_faint(), 0.8f,
                                  "放開 R 送出");
         } else if (answering) {
-            draw_avatar(font, 185, 330, play_busy ? ANIM_SPEAK :
-                        waiting_reply ? ANIM_THINK : ANIM_ANSWER);
+            draw_avatar(font, 185, 330, eff_mode);
             /* latest user question, small and grey */
             for (int i = nmsgs - 1; i >= 0; i--) {
                 if (msgs[i].from_user) {
@@ -2007,16 +2165,13 @@ int main(int argc, char *argv[]) {
                                      0.85f, line);
             }
         } else {
-            draw_avatar(font, 600, 440,
-                        play_busy ? ANIM_SPEAK :
-                        frame_no < 180 ? ANIM_BOOT :
-                        st == MUSE_LINK_IDLE ? ANIM_IDLE :
-                        st == MUSE_LINK_BACKOFF ||
-                        st == MUSE_LINK_INVALID_PAIRING ||
-                        st == MUSE_LINK_UNPAIRED_REMOTE ? ANIM_ERROR :
-                        st == MUSE_LINK_UNPAIRED ? ANIM_OFF :
-                        ANIM_THINK);
-            if (st == MUSE_LINK_IDLE)
+            draw_avatar(font, 600, 440, eff_mode);
+            if (st == MUSE_LINK_IDLE && ui_mood == UI_BUSY &&
+                presence_text[0])
+                vita2d_pgf_draw_text(font, 64, 250,
+                                     col_muted(), 0.9f,
+                                     presence_text);
+            else if (st == MUSE_LINK_IDLE)
                 vita2d_pgf_draw_text(font, 64, 250,
                                      col_muted(), 1.0f,
                                      "嗨，我是 Muse");
