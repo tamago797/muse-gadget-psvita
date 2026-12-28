@@ -3,7 +3,8 @@
 
 Input: a locally supplied image (assets/rabbit.webp/png/jpg) of a
 grey-white Dutch plush rabbit wearing a headset at a laptop on a
-white background (00.64; 00.59-00.63 used a cream rabbit on black,
+white background (00.66 avatar option 2: white ventral/forepaws,
+small grey waist patch; 00.64 grey-white, 00.59-00.63 cream).
 which washed out on the dark theme). The near-white background is
 flood-filled transparent from the borders (the white blaze/belly
 are enclosed by grey fur, so they survive), the character is
@@ -125,8 +126,8 @@ def _fur_amount(r, g, b):
 
 
 def paw_alpha(char):
-    """Alpha mask of the front paw: grey-fur pixels inside an
-    ellipse over the paw. Desk/laptop (bright neutral) excluded,
+    """Alpha mask of the front paw: grey/white fur pixels inside an
+    ellipse over the paw. Desk/laptop excluded by a bottom fade,
     so the sprite has no boxy background ghost."""
     w, h = char.size
     box = (int(PAW_BOX[0] * w), int(PAW_BOX[1] * h),
@@ -145,7 +146,16 @@ def paw_alpha(char):
     for y in range(ph):
         for x in range(pw):
             r, g, b, a = px[x, y]
-            ap[x, y] = int(a * _fur_amount(r, g, b) * ep[x, y] / 255)
+            amt = _fur_amount(r, g, b)
+            # 00.66 forepaws are white fur: bright, low saturation.
+            lum = _lum(r, g, b)
+            if lum > 168 and max(r, g, b) - min(r, g, b) < 26 \
+                    and r - b < 20:
+                amt = max(amt, min(1.0, (lum - 168) / 30.0))
+            # fade out towards the desk surface (global y > 0.82)
+            gy = (box[1] + y) / char.size[1]
+            amt *= max(0.0, min(1.0, (0.865 - gy) / 0.045))
+            ap[x, y] = int(a * amt * ep[x, y] / 255)
     return alpha.filter(ImageFilter.GaussianBlur(1.5)), box
 
 
@@ -181,21 +191,21 @@ def recolor(img, base):
     # around the eyes and the cheeks (Dutch mask).
     keep = Image.new("L", (w, h), 0)
     for cx, cy, rx, ry, blur in (
-            (0.405, 0.50, 0.030, 0.075, 6),   # nose blaze
-            (0.405, 0.565, 0.052, 0.034, 7),  # muzzle / mouth
-            (0.385, 0.72, 0.125, 0.115, 16)):  # belly
+            (0.485, 0.515, 0.028, 0.060, 6),  # nose blaze
+            (0.485, 0.565, 0.050, 0.032, 7),  # muzzle / mouth
+            (0.470, 0.72, 0.130, 0.110, 16)):  # belly / ventral
         m = _ellipse_mask((w, h), cx, cy, rx, ry, blur=blur)
         keep = Image.composite(Image.new("L", (w, h), 255), keep, m)
     # Exclusion zones: laptop (right-lower), desk (bottom),
     # headset cups - neutral props must not take the fur colour.
     excl = Image.new("L", (w, h), 0)
     ed = ImageDraw.Draw(excl)
-    ed.rectangle([0.64 * w, 0.63 * h, w, 0.92 * h], fill=255)
+    ed.rectangle([0.54 * w, 0.63 * h, w, 0.92 * h], fill=255)
     ed.rectangle([0.47 * w, 0.80 * h, w, 0.92 * h], fill=255)
-    ed.rectangle([0, 0.88 * h, w, h], fill=255)
+    ed.rectangle([0.16 * w, 0.845 * h, w, h], fill=255)
     ed.ellipse([0.02 * w, 0.33 * h, 0.20 * w, 0.58 * h], fill=255)
     ed.ellipse([0.605 * w, 0.33 * h, 0.70 * w, 0.58 * h], fill=255)
-    ed.rectangle([0.06 * w, 0.262 * h, 0.68 * w, 0.322 * h], fill=255)  # headset band
+    ed.rectangle([0.06 * w, 0.22 * h, 0.68 * w, 0.33 * h], fill=255)  # headset band
     excl = excl.filter(ImageFilter.GaussianBlur(8))
     src = img.convert("RGBA")
     if base is None:
