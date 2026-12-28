@@ -372,7 +372,7 @@ pending_count / snapshot 包裝等），log 只記 count 與欄位名。
 
 | 項目 | 選項 |
 |---|---|
-| Avatar 樣式 | 官方像素（mood clips）/ 毛絨大頭照 / 自訂圖片 / 無角色（純文字） |
+| Avatar 樣式 | 官方像素（mood clips）/ 毛絨大頭照 / 絨毛兔子（個人版）/ 自訂圖片 / 點陣聖誕樹 / 無角色（純文字） |
 | 像素濾鏡 | 銳利像素（point）/ 平滑（linear） |
 | 角色大小 | 大 / 中 / 小 |
 | 語音回覆 | 開 / 關（關閉時不播放 TTS，文字照常） |
@@ -437,3 +437,30 @@ width cache, rewrap throttled to ~5 Hz while streaming, no
 per-delta file I/O, fewer background draws, 4 MB vita2d pool,
 texture guards, and a 1 Hz `ux0:/data/muse/frame_phase.txt`
 breadcrumb (overwrite) for post-crash localization.
+
+## 00.59 avatar styles: dot tree + plush rabbit
+
+Dot-matrix Christmas tree (settings value 4): procedural white
+dot cone rotating about the Y axis on a black panel, depth-based
+dot size/brightness, ~10%-height dotted trunk, falling snow;
+decorations fixed on the surface rotate with it (small white
+snowflake, medium real-time clock with red second hand, large
+white snowflake, "Merry Christmas" lettering wrapped
+left-to-right fading at the back) and a blue Star of Bethlehem
+on top rotates in sync (squashes edge-on). <=700 points total
+in two depth passes. Generic graphics, included in the clean
+release. Rotation speed/brightness vary by state
+(listening/thinking faster, speaking pulses, error/off dim).
+
+Plush rabbit secretary (settings value 5, personal build only):
+cream plush rabbit with headset at a laptop, cut out from a
+locally supplied assets/rabbit.webp by tools/gen_rabbit.py and
+packaged as app0:/rabbit.png (+ rabbit_paw.png/
+rabbit_paw_r.png paw sprites; base paw erased) with breathing
+and alternating typing-paw animation (faster while thinking).
+Four Dutch-rabbit fur colourways (black/grey/orange/brown-white,
+default orange-white) are recoloured programmatically keeping
+the white blaze/belly; Settings > Rabbit fur, persisted as
+rabbit_color in settings.json.
+Derived from the official style: gitignored, never committed,
+excluded from MUSE_CLEAN_RELEASE.

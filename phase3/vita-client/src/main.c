@@ -28,6 +28,7 @@
 #include <psp2/touch.h>
 #include <psp2/audioin.h>
 #include <psp2/audioout.h>
+#include <psp2/rtc.h>
 #include "../third_party/minimp3/minimp3.h"
 #include <stdlib.h>
 #include <math.h>
@@ -770,14 +771,19 @@ static void send_user_text(const char *text) {
  * theme. Persisted to ux0:/data/muse/settings.json and reloaded at
  * startup. Avatar style: 0 official pixel clips, 1 plush portrait
  * (app0:/avatar.png), 2 custom image the user drops at
- * ux0:/data/muse/avatar.png, 3 none (text only). Multiple styles
+ * ux0:/data/muse/avatar.png, 3 none (text only), 4 procedural
+ * black-and-white dot-matrix Christmas tree (00.59, generic
+ * graphics, also in the clean release), 5 plush rabbit secretary
+ * (00.59, app0:/rabbit.png, personal build only - derived from
+ * the official style, excluded from the clean release). Multiple
+ * styles
  * ship side by side in one VPK and switch live (personal use).
  * If the chosen style's
  * textures are missing (e.g. built without the SDK, so no pixel
  * clips were packaged) rendering falls back to whichever style is
  * available instead of crashing. */
 enum avatar_style { AV_PIXEL = 0, AV_PLUSH = 1, AV_CUSTOM = 2,
-                    AV_NONE = 3 };
+                    AV_NONE = 3, AV_TREE = 4, AV_RABBIT = 5 };
 static struct {
     int avatar_style; /* enum avatar_style */
     int smooth;       /* 0 point filter, 1 linear */
@@ -785,12 +791,13 @@ static struct {
     int tts;          /* 1 spoken replies on */
     int dark;         /* 0 light theme, 1 dark */
     int approval_notify; /* 1 banner+beep on pending approvals */
+    int rabbit_color; /* 0 black/1 grey/2 orange/3 brown-white */
 #ifdef MUSE_CLEAN_RELEASE
 /* Clean release ships no official avatar: default to the user's
  * own ux0:/data/muse/avatar.png (generic sparkle if absent). */
-} settings = { AV_CUSTOM, 0, 0, 1, 0, 1 };
+} settings = { AV_CUSTOM, 0, 0, 1, 0, 1, 2 };
 #else
-} settings = { AV_PIXEL, 0, 0, 1, 0, 1 };
+} settings = { AV_PIXEL, 0, 0, 1, 0, 1, 2 };
 #endif
 static int settings_open = 0;
 static int settings_sel = 0;
@@ -810,7 +817,7 @@ static void settings_load(void) {
     if (muse_file_read(SETTINGS_PATH, &json, &len) != 0 || !json)
         return;
     settings.avatar_style = settings_parse_int(
-        json, "\"avatar_style\"", settings.avatar_style, 0, 3);
+        json, "\"avatar_style\"", settings.avatar_style, 0, 5);
     settings.smooth = settings_parse_int(json, "\"smooth\"",
                                          settings.smooth, 0, 1);
     settings.size = settings_parse_int(json, "\"size\"",
@@ -821,11 +828,14 @@ static void settings_load(void) {
                                        settings.dark, 0, 1);
 #ifdef MUSE_CLEAN_RELEASE
     if (settings.avatar_style != AV_CUSTOM &&
-        settings.avatar_style != AV_NONE)
+        settings.avatar_style != AV_NONE &&
+        settings.avatar_style != AV_TREE)
         settings.avatar_style = AV_CUSTOM;
 #endif
     settings.approval_notify = settings_parse_int(
         json, "\"approval_notify\"", settings.approval_notify, 0, 1);
+    settings.rabbit_color = settings_parse_int(
+        json, "\"rabbit_color\"", settings.rabbit_color, 0, 3);
     free(json);
 }
 static void settings_save(void) {
@@ -833,9 +843,10 @@ static void settings_save(void) {
     int n = snprintf(json, sizeof(json),
         "{\n  \"avatar_style\": %d,\n  \"smooth\": %d,\n"
         "  \"size\": %d,\n  \"tts\": %d,\n  \"dark\": %d,\n"
-        "  \"approval_notify\": %d\n}\n",
+        "  \"approval_notify\": %d,\n  \"rabbit_color\": %d\n}\n",
         settings.avatar_style, settings.smooth, settings.size,
-        settings.tts, settings.dark, settings.approval_notify);
+        settings.tts, settings.dark, settings.approval_notify,
+        settings.rabbit_color);
     if (n > 0)
         muse_file_write_atomic(SETTINGS_PATH, json,
                                (size_t)(n < (int)sizeof(json)
@@ -889,6 +900,15 @@ static const struct { const char *file; int frames; } CLIPS[] = {
 static vita2d_texture *clip_tex[9];
 static vita2d_texture *plush_tex = NULL;
 static vita2d_texture *custom_tex = NULL; /* ux0:/data/muse/avatar.png */
+/* Plush rabbit fur variants (personal): bw/gw/ow/brw */
+static vita2d_texture *rabbit_tex[4];
+static vita2d_texture *rabbit_paw_tex[4];
+static vita2d_texture *rabbit_paw_r_tex[4];
+static int rabbit_idx(void) {
+    int i = settings.rabbit_color;
+    if (i < 0 || i > 3 || !rabbit_tex[i]) i = 2; /* orange-white */
+    return i;
+}
 static enum anim_mode clip_mode = ANIM_BOOT;
 static unsigned long clip_start_frame = 0;
 static float avatar_x = 600.0f, avatar_h = 440.0f;
@@ -969,6 +989,10 @@ static void draw_background(void) {
 }
 static int effective_avatar_style(void) {
     if (settings.avatar_style == AV_NONE) return AV_NONE;
+    if (settings.avatar_style == AV_TREE) return AV_TREE;
+    if (settings.avatar_style == AV_RABBIT &&
+        rabbit_tex[rabbit_idx()])
+        return AV_RABBIT;
     if (settings.avatar_style == AV_PIXEL) {
         for (int i = 0; i < 9; i++)
             if (clip_tex[i]) return AV_PIXEL;
@@ -996,14 +1020,226 @@ static void apply_pixel_filter(void) {
         if (clip_tex[i])
             vita2d_texture_set_filters(clip_tex[i], f, f);
 }
-static void draw_avatar(float target_x, float target_h,
-                        enum anim_mode mode) {
+
+/* ------------------------------------------------ dot tree (00.59)
+ * Procedural white dot-matrix Christmas tree on a black panel,
+ * rotating about the vertical axis (preview v4): cone of white
+ * points (size/brightness follow depth), ~10%-height dotted
+ * trunk, decorations fixed on the tree surface rotating with it
+ * (small white snowflake up top, medium real-time clock with red
+ * second hand, large white snowflake below, "Merry Christmas"
+ * lettering wrapped left-to-right fading at the back), and a
+ * blue Star of Bethlehem on top rotating in sync (squashes
+ * edge-on). Generic graphics from code - no image assets, so it
+ * ships in the clean release too. Budget: <=700 points total,
+ * drawn as small rectangles in back/front depth passes (no
+ * sorting, no O(n^2)); decorations are a bounded number of
+ * lines/letters. Temp-pool friendly (00.58 lesson). */
+#define TREE_POINTS 520
+#define TREE_TRUNK_POINTS 70
+#define TREE_SNOW 24
+static float tree_angle = 0.0f;
+static float tree_hash(int i, float salt) {
+    float v = sinf(i * 12.9898f + salt * 78.233f) * 43758.5453f;
+    return v - floorf(v);
+}
+static void draw_snowflake(float cx, float cy, float r, int alpha) {
+    unsigned int c = RGBA8(0xFF, 0xFF, 0xFF, alpha);
+    for (int i = 0; i < 6; i++) {
+        float a = i * 3.14159f / 3.0f;
+        float ex = cx + cosf(a) * r, ey = cy + sinf(a) * r;
+        vita2d_draw_line(cx, cy, ex, ey, c);
+        float mx = cx + cosf(a) * r * 0.6f;
+        float my = cy + sinf(a) * r * 0.6f;
+        vita2d_draw_line(mx, my, cx + cosf(a - 0.6f) * r * 0.85f,
+                         cy + sinf(a - 0.6f) * r * 0.85f, c);
+        vita2d_draw_line(mx, my, cx + cosf(a + 0.6f) * r * 0.85f,
+                         cy + sinf(a + 0.6f) * r * 0.85f, c);
+    }
+}
+static void draw_tree_clock(float cx, float cy, float r, int alpha) {
+    unsigned int c = RGBA8(0xFF, 0xFF, 0xFF, alpha);
+    for (int i = 0; i < 24; i++) { /* rim as line segments */
+        float a0 = i * 6.28318f / 24, a1 = (i + 1) * 6.28318f / 24;
+        vita2d_draw_line(cx + cosf(a0) * r, cy + sinf(a0) * r,
+                         cx + cosf(a1) * r, cy + sinf(a1) * r, c);
+    }
+    for (int i = 0; i < 12; i++) {
+        float a = i * 3.14159f / 6.0f;
+        vita2d_draw_line(cx + cosf(a) * r * 0.82f,
+                         cy + sinf(a) * r * 0.82f,
+                         cx + cosf(a) * r * 0.94f,
+                         cy + sinf(a) * r * 0.94f, c);
+    }
+    SceDateTime dt;
+    memset(&dt, 0, sizeof(dt));
+    sceRtcGetCurrentClockLocalTime(&dt);
+    float hh = (dt.hour % 12) + dt.minute / 60.0f;
+    float mm = dt.minute + dt.second / 60.0f;
+    float ha = -1.5708f + hh * 3.14159f / 6.0f;
+    float ma = -1.5708f + mm * 3.14159f / 30.0f;
+    float sa = -1.5708f + dt.second * 3.14159f / 30.0f;
+    vita2d_draw_line(cx, cy, cx + cosf(ha) * r * 0.5f,
+                     cy + sinf(ha) * r * 0.5f, c);
+    vita2d_draw_line(cx, cy, cx + cosf(ma) * r * 0.75f,
+                     cy + sinf(ma) * r * 0.75f, c);
+    vita2d_draw_line(cx, cy, cx + cosf(sa) * r * 0.85f,
+                     cy + sinf(sa) * r * 0.85f,
+                     RGBA8(0xFF, 0x78, 0x78, alpha));
+    vita2d_draw_fill_circle(cx, cy, 2.5f, c);
+}
+/* Blue Star of Bethlehem, rotating with the tree: horizontal
+ * squash by |cos(angle)| so it narrows edge-on. Filled with
+ * scanline rectangles (bounded, no draw_array stack vertices). */
+static void draw_bethlehem(float cx, float cy, float r, float ang) {
+    float w = fabsf(cosf(ang));
+    if (w < 0.12f) w = 0.12f;
+    for (int pass = 0; pass < 2; pass++) {
+        float rr = pass ? r * 0.62f : r;
+        unsigned int c = pass ? RGBA8(0xE6,0xF4,0xFF,0xFF)
+                              : RGBA8(0x9F,0xD4,0xFF,0xFF);
+        int steps = 26;
+        for (int i = 0; i < steps; i++) {
+            float t = -1.0f + 2.0f * i / (steps - 1); /* -1..1 */
+            float y = cy + t * rr * (t < 0 ? 1.5f : 1.15f);
+            /* 4-point star profile: wide at centre, points top/
+             * bottom/left/right */
+            float half = rr * (1.0f - fabsf(t)) * 0.9f +
+                         rr * 0.10f * (1.0f - fabsf(t));
+            if (fabsf(t) < 0.16f) half = rr;
+            half *= w;
+            float sh = rr * 2.65f / steps + 1.0f;
+            vita2d_draw_rectangle(cx - half, y, half * 2, sh, c);
+        }
+    }
+}
+static void draw_dot_tree(vita2d_pgf *font, float cx, float bottom,
+                          float h, enum anim_mode mode) {
+    float speed = 0.011f, bright = 1.0f;
+    switch (mode) {
+    case ANIM_LISTEN: speed = 0.020f; break;
+    case ANIM_THINK: case ANIM_ANSWER: speed = 0.027f; break;
+    case ANIM_SPEAK:
+        speed = 0.016f;
+        bright = 0.9f + 0.25f * sinf(frame_no * 0.35f);
+        break;
+    case ANIM_HAPPY: speed = 0.022f; bright = 1.15f; break;
+    case ANIM_ERROR: speed = 0.004f; bright = 0.55f; break;
+    case ANIM_OFF: speed = 0.0f; bright = 0.45f; break;
+    default: break;
+    }
+    tree_angle += speed;
+    float pw = h * 0.84f;
+    float px = cx - pw / 2, py = bottom - h;
+    vita2d_draw_rectangle(px, py, pw, h, RGBA8(0x05,0x05,0x05,0xF5));
+    float scale = h / 500.0f;
+    float tree_top = py + h * 0.14f;
+    float tree_bot = py + h * 0.82f;
+    /* falling snow inside the panel */
+    for (int i = 0; i < TREE_SNOW; i++) {
+        float sx = px + 12 + fmodf(i * 67.3f + frame_no * 0.10f,
+                                   pw - 24);
+        float sy = py + 10 + fmodf(i * 91.7f + frame_no * 0.40f,
+                                   h - 20);
+        float r = (1.4f + (i % 3)) * scale * 1.6f;
+        vita2d_draw_rectangle(sx, sy, r, r, RGBA8(0xAA,0xAA,0xAA,0x90));
+    }
+    /* decorations fixed on the cone surface (angle, y frac,
+     * radius frac of pw, size frac of h); drawn in the depth
+     * pass matching their current facing */
+    static const struct { int kind; float yf, rf, a, sf; } deco[3] = {
+        {0, 0.30f, 0.13f, 0.6f, 0.034f},  /* small snowflake */
+        {1, 0.456f, 0.225f, 2.4f, 0.060f}, /* clock */
+        {0, 0.65f, 0.325f, 4.4f, 0.084f},  /* large snowflake */
+    };
+    for (int pass = 0; pass < 2; pass++) {
+        /* cone points */
+        for (int i = 0; i < TREE_POINTS; i++) {
+            float t = powf(tree_hash(i, 1), 0.85f); /* 0 top 1 bot */
+            float ang = tree_hash(i, 2) * 6.28318f + tree_angle;
+            float depth = sinf(ang);
+            if ((pass == 0) != (depth < 0)) continue;
+            float radius = (0.015f + 0.385f * t) * pw;
+            float x = cx + cosf(ang) * radius;
+            float y = tree_top + t * (tree_bot - tree_top);
+            float d01 = (depth + 1.0f) * 0.5f;
+            int g = (int)((90 + 165 * d01) * bright);
+            if (g > 255) g = 255;
+            float r = (1.1f + 2.4f * d01) * scale * 1.7f *
+                      (0.7f + 0.6f * tree_hash(i, 3));
+            vita2d_draw_rectangle(x - r / 2, y - r / 2, r, r,
+                                  RGBA8(g, g, g, 0xFF));
+        }
+        /* trunk: dotted cylinder, ~10% of panel height */
+        for (int i = 0; i < TREE_TRUNK_POINTS; i++) {
+            float ang = tree_hash(i, 4) * 6.28318f + tree_angle;
+            float depth = sinf(ang);
+            if ((pass == 0) != (depth < 0)) continue;
+            float x = cx + cosf(ang) * pw * 0.04f;
+            float y = tree_bot + tree_hash(i, 5) * h * 0.10f;
+            float d01 = (depth + 1.0f) * 0.5f;
+            int rr2 = (int)((70 + 60 * d01) * bright);
+            int gg = (int)((45 + 38 * d01) * bright);
+            int bb = (int)((25 + 20 * d01) * bright);
+            float r = 2.6f * scale * 1.7f;
+            vita2d_draw_rectangle(x - r / 2, y - r / 2, r, r,
+                                  RGBA8(rr2, gg, bb, 0xFF));
+        }
+        /* snowflakes + clock */
+        for (int d = 0; d < 3; d++) {
+            float ang = deco[d].a + tree_angle;
+            float depth = sinf(ang);
+            if ((pass == 0) != (depth < 0)) continue;
+            float d01 = (depth + 1.0f) * 0.5f;
+            float x = cx + cosf(ang) * deco[d].rf * pw;
+            float y = py + deco[d].yf * h;
+            float sz = deco[d].sf * h * (0.55f + 0.45f * d01);
+            int alpha = (int)((0.25f + 0.75f * d01) * 255 * bright);
+            if (alpha > 255) alpha = 255;
+            if (deco[d].kind == 1)
+                draw_tree_clock(x, y, sz, alpha);
+            else
+                draw_snowflake(x, y, sz, alpha);
+        }
+        /* "Merry Christmas" wrapped on the cone, left-to-right
+         * on the front face (angle decreases per letter),
+         * fading out around the back */
+        if (font) {
+            static const char word[] = "Merry Christmas";
+            for (int i = 0; word[i]; i++) {
+                float ang = tree_angle + 2.6f - i * 0.155f;
+                float depth = sinf(ang);
+                if (depth < -0.35f) continue;
+                if ((pass == 0) != (depth < 0)) continue;
+                float d01 = (depth + 1.0f) * 0.5f;
+                int alpha = (int)((0.2f + 0.8f * d01) * 255 *
+                                  bright);
+                if (alpha > 255) alpha = 255;
+                char ch[2] = {word[i], 0};
+                float x = cx + cosf(ang) * pw * 0.265f;
+                int w = vita2d_pgf_text_width(font, 0.62f * scale *
+                                              1.7f, ch);
+                vita2d_pgf_draw_text(font, x - w / 2,
+                                     py + h * 0.575f,
+                                     RGBA8(0xFF,0xFF,0xFF,alpha),
+                                     0.62f * scale * 1.7f, ch);
+            }
+        }
+    }
+    draw_bethlehem(cx, py + h * 0.075f, h * 0.064f, tree_angle);
+}
+static void draw_avatar(vita2d_pgf *font, float target_x,
+                        float target_h, enum anim_mode mode) {
     static const float size_factor[3] = {1.0f, 0.78f, 0.58f};
     target_h *= size_factor[settings.size];
     /* smooth glide between hero (centre-right) and side layouts */
     avatar_x += (target_x - avatar_x) * 0.08f;
     avatar_h += (target_h - avatar_h) * 0.08f;
     int style = effective_avatar_style();
+    if (style == AV_TREE) {
+        draw_dot_tree(font, avatar_x, 502.0f, avatar_h, mode);
+        return;
+    }
     if (style == AV_NONE) {
 #ifdef MUSE_CLEAN_RELEASE
         /* No custom image yet: generic glowing sparkle orb
@@ -1022,9 +1258,12 @@ static void draw_avatar(float target_x, float target_h,
 #endif
         return;
     }
-    if (style == AV_PLUSH || style == AV_CUSTOM) {
+    if (style == AV_PLUSH || style == AV_CUSTOM ||
+        style == AV_RABBIT) {
         vita2d_texture *tex = style == AV_CUSTOM ? custom_tex
-                                                 : plush_tex;
+                              : style == AV_RABBIT
+                                    ? rabbit_tex[rabbit_idx()]
+                                                   : plush_tex;
         float bob = sinf(frame_no * 0.045f) * 6.0f;
         float breathe = 1.0f + sinf(frame_no * 0.03f) * 0.012f;
         float h = avatar_h * breathe;
@@ -1035,6 +1274,40 @@ static void draw_avatar(float target_x, float target_h,
         if (w > 560.0f) { w = 560.0f; h = w * th / tw; }
         vita2d_draw_texture_scale(tex, avatar_x - w / 2,
                                   502.0f - h + bob, w / tw, h / th);
+        if (style == AV_RABBIT &&
+            rabbit_paw_tex[rabbit_idx()] &&
+            rabbit_paw_r_tex[rabbit_idx()]) {
+            /* Typing paws: paw sprites (cropped by
+             * tools/gen_rabbit.py, base paw erased) alternate
+             * up/down and forward/back over the keyboard.
+             * Faster while thinking/answering. */
+            float rate = (mode == ANIM_THINK ||
+                          mode == ANIM_ANSWER) ? 0.85f : 0.5f;
+            float ph = sinf(frame_no * rate);
+            float pw2 = w * 0.28f, ph2 = h * 0.17f;
+            float base_x = avatar_x - w / 2;
+            float base_y = 502.0f - h + bob;
+            float lift_l = ph > 0 ? ph : 0;
+            float lift_r = ph < 0 ? -ph : 0;
+            float ptw = (float)vita2d_texture_get_width(
+                rabbit_paw_tex[rabbit_idx()]);
+            float pth = (float)vita2d_texture_get_height(
+                rabbit_paw_tex[rabbit_idx()]);
+            if (ptw > 0 && pth > 0) {
+                /* left paw at its original spot */
+                vita2d_draw_texture_scale(
+                    rabbit_paw_tex[rabbit_idx()],
+                    base_x + w * 0.17f + ph * w * 0.012f,
+                    base_y + h * 0.68f - lift_l * h * 0.022f,
+                    pw2 / ptw, ph2 / pth);
+                /* right (mirrored) paw beside the laptop */
+                vita2d_draw_texture_scale(
+                    rabbit_paw_r_tex[rabbit_idx()],
+                    base_x + w * 0.42f - ph * w * 0.012f,
+                    base_y + h * 0.70f - lift_r * h * 0.022f,
+                    pw2 * 0.92f / ptw, ph2 * 0.92f / pth);
+            }
+        }
         return;
     }
     if (mode != clip_mode) {
@@ -1138,11 +1411,11 @@ static void draw_approvals_banner(vita2d_pgf *font) {
 }
 
 /* ------------------------------------------------ settings menu */
-#define SETTINGS_ROWS 6
+#define SETTINGS_ROWS 7
 static const char *settings_label(int row) {
     static const char *labels[SETTINGS_ROWS] = {
-        "Avatar 樣式", "像素濾鏡", "角色大小", "語音回覆", "主題",
-        "待授權通知"};
+        "Avatar 樣式", "兔子毛色", "像素濾鏡", "角色大小",
+        "語音回覆", "主題", "待授權通知"};
     return labels[row];
 }
 static const char *settings_value(int row) {
@@ -1150,19 +1423,28 @@ static const char *settings_value(int row) {
     case 0:
 #ifdef MUSE_CLEAN_RELEASE
         return settings.avatar_style == AV_CUSTOM ? "自訂圖片" :
+               settings.avatar_style == AV_TREE ? "點陣聖誕樹" :
                "無角色";
 #else
         return settings.avatar_style == AV_PIXEL ? "官方像素" :
                settings.avatar_style == AV_PLUSH ? "毛絨大頭照" :
                settings.avatar_style == AV_CUSTOM ? "自訂圖片" :
+               settings.avatar_style == AV_TREE ? "點陣聖誕樹" :
+               settings.avatar_style == AV_RABBIT ? "絨毛兔子" :
                "無角色";
 #endif
-    case 1: return settings.smooth ? "平滑" : "銳利像素";
-    case 2:
+    case 1: {
+        static const char *fur[4] = {"黑白", "灰白", "橘白",
+                                     "棕白"};
+        int i = settings.rabbit_color;
+        return fur[i < 0 || i > 3 ? 2 : i];
+    }
+    case 2: return settings.smooth ? "平滑" : "銳利像素";
+    case 3:
         return settings.size == 0 ? "大" :
                settings.size == 1 ? "中" : "小";
-    case 3: return settings.tts ? "開" : "關";
-    case 4: return settings.dark ? "深色" : "淺色";
+    case 4: return settings.tts ? "開" : "關";
+    case 5: return settings.dark ? "深色" : "淺色";
     default: return settings.approval_notify ? "開" : "關";
     }
 }
@@ -1171,32 +1453,46 @@ static void settings_cycle(int row) {
     case 0:
 #ifdef MUSE_CLEAN_RELEASE
         settings.avatar_style =
-            settings.avatar_style == AV_CUSTOM ? AV_NONE : AV_CUSTOM;
+            settings.avatar_style == AV_CUSTOM ? AV_TREE :
+            settings.avatar_style == AV_TREE ? AV_NONE : AV_CUSTOM;
 #else
-        settings.avatar_style = (settings.avatar_style + 1) % 4;
+        /* cycle: pixel -> plush -> rabbit -> custom -> tree
+         * -> none */
+        {
+            static const int order[6] = {AV_PIXEL, AV_PLUSH,
+                                         AV_RABBIT, AV_CUSTOM,
+                                         AV_TREE, AV_NONE};
+            int cur = 0;
+            for (int i = 0; i < 6; i++)
+                if (order[i] == settings.avatar_style) cur = i;
+            settings.avatar_style = order[(cur + 1) % 6];
+        }
 #endif
         break;
     case 1:
+        settings.rabbit_color = (settings.rabbit_color + 1) % 4;
+        break;
+    case 2:
         settings.smooth = !settings.smooth;
         apply_pixel_filter();
         break;
-    case 2: settings.size = (settings.size + 1) % 3; break;
-    case 3: settings.tts = !settings.tts; break;
-    case 4: settings.dark = !settings.dark; break;
+    case 3: settings.size = (settings.size + 1) % 3; break;
+    case 4: settings.tts = !settings.tts; break;
+    case 5: settings.dark = !settings.dark; break;
     default: settings.approval_notify = !settings.approval_notify; break;
     }
     settings_save();
 }
 static void draw_settings_menu(vita2d_pgf *font) {
     vita2d_draw_rectangle(0, 0, 960, 544, RGBA8(0x10,0x14,0x20,0x99));
-    float px = 280, py = 72, pw = 400, ph = 400;
+    float px = 280, py = 52, pw = 400, ph = 440;
     vita2d_draw_rectangle(px, py, pw, ph,
                           settings.dark ? RGBA8(0x22,0x2C,0x42,0xFF)
                                         : RGBA8(0xFF,0xFF,0xFF,0xFF));
     vita2d_pgf_draw_text(font, px + 28, py + 44, col_text(), 1.05f,
                          "設定");
     for (int i = 0; i < SETTINGS_ROWS; i++) {
-        float ry = py + 76 + i * 48;
+        float ry = py + 76 + i * 44;
         if (i == settings_sel)
             vita2d_draw_rectangle(px + 14, ry - 28, pw - 28, 42,
                                   settings.dark
@@ -1258,7 +1554,7 @@ int main(int argc, char *argv[]) {
     cfg.factory = tls_factory;
     cfg.destroy = tls_destroy;
     cfg.display_name = "PS Vita";
-    cfg.version = "0.5.8";
+    cfg.version = "0.5.9";
     cfg.timeout_ms = 15000;
     g_link = muse_link_create(&cfg);
     SceUID thid = sceKernelCreateThread("muse_link", link_thread,
@@ -1284,6 +1580,31 @@ int main(int argc, char *argv[]) {
         vita2d_texture_set_filters(plush_tex,
                                    SCE_GXM_TEXTURE_FILTER_LINEAR,
                                    SCE_GXM_TEXTURE_FILTER_LINEAR);
+#ifndef MUSE_CLEAN_RELEASE
+    {
+        static const char *fur[4] = {"bw", "gw", "ow", "brw"};
+        for (int i = 0; i < 4; i++) {
+            char path[64];
+            snprintf(path, sizeof(path), "app0:/rabbit_%s.png",
+                     fur[i]);
+            rabbit_tex[i] = vita2d_load_PNG_file(path);
+            snprintf(path, sizeof(path),
+                     "app0:/rabbit_paw_%s.png", fur[i]);
+            rabbit_paw_tex[i] = vita2d_load_PNG_file(path);
+            snprintf(path, sizeof(path),
+                     "app0:/rabbit_paw_r_%s.png", fur[i]);
+            rabbit_paw_r_tex[i] = vita2d_load_PNG_file(path);
+            vita2d_texture *rt[3] = {rabbit_tex[i],
+                                     rabbit_paw_tex[i],
+                                     rabbit_paw_r_tex[i]};
+            for (int j = 0; j < 3; j++)
+                if (rt[j])
+                    vita2d_texture_set_filters(
+                        rt[j], SCE_GXM_TEXTURE_FILTER_LINEAR,
+                        SCE_GXM_TEXTURE_FILTER_LINEAR);
+        }
+    }
+#endif
     custom_tex = vita2d_load_PNG_file("ux0:/data/muse/avatar.png");
     if (custom_tex)
         vita2d_texture_set_filters(custom_tex,
@@ -1427,8 +1748,9 @@ int main(int argc, char *argv[]) {
             if (touch.reportNum > 0 && touch_prev_y < 0) {
                 int tx = touch.report[0].x * 960 / 1920;
                 int ty = touch.report[0].y * 544 / 1088;
-                if (tx >= 280 && tx < 680 && ty >= 120 && ty < 408) {
-                    int row = (ty - 120) / 48;
+                if (tx >= 280 && tx < 680 && ty >= 100 &&
+                    ty < 100 + SETTINGS_ROWS * 44) {
+                    int row = (ty - 100) / 44;
                     if (row >= 0 && row < SETTINGS_ROWS) {
                         settings_sel = row;
                         settings_cycle(row);
@@ -1560,7 +1882,7 @@ int main(int argc, char *argv[]) {
         int has_reply = nmsgs > 0 && !msgs[nmsgs - 1].from_user;
         int answering = waiting_reply || has_reply;
         if (voice_recording) {
-            draw_avatar(210, 340, ANIM_LISTEN);
+            draw_avatar(font, 210, 340, ANIM_LISTEN);
             vita2d_pgf_draw_text(font, 420, 210,
                                  col_text(), 1.15f,
                                  "Listening");
@@ -1588,7 +1910,7 @@ int main(int argc, char *argv[]) {
                                  col_faint(), 0.8f,
                                  "放開 R 送出");
         } else if (answering) {
-            draw_avatar(185, 330, play_busy ? ANIM_SPEAK :
+            draw_avatar(font, 185, 330, play_busy ? ANIM_SPEAK :
                         waiting_reply ? ANIM_THINK : ANIM_ANSWER);
             /* latest user question, small and grey */
             for (int i = nmsgs - 1; i >= 0; i--) {
@@ -1667,7 +1989,7 @@ int main(int argc, char *argv[]) {
                                      0.85f, line);
             }
         } else {
-            draw_avatar(600, 440,
+            draw_avatar(font, 600, 440,
                         play_busy ? ANIM_SPEAK :
                         frame_no < 180 ? ANIM_BOOT :
                         st == MUSE_LINK_IDLE ? ANIM_IDLE :

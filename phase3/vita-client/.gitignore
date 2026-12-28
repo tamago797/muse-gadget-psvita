@@ -5,3 +5,7 @@ avatar/
 *.png
 !sce_sys/**/*.png
 build*/
+# Plush rabbit secretary source/derivatives: derived from the
+# official style, personal build only, never commit (00.59).
+assets/rabbit.*
+rabbit.png

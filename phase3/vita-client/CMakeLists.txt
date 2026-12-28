@@ -21,7 +21,7 @@ include("${VITASDK}/share/vita.cmake" REQUIRED)
 
 set(VITA_APP_NAME "Muse Gadget")
 set(VITA_TITLEID  "MUSEV0002")
-set(VITA_VERSION  "00.58")
+set(VITA_VERSION  "00.59")
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Os")
 
@@ -126,6 +126,41 @@ else()
 endif()
 add_custom_target(gen_icons DEPENDS ${GEN_ASSETS}/sce_sys/icon0.png)
 
+## Plush rabbit secretary texture (00.59, personal build only):
+## generated from a locally supplied assets/rabbit.webp|png|jpg
+## by tools/gen_rabbit.py. The image is derived from the official
+## Muse style, so it is gitignored and excluded from the clean
+## release, like the official avatar clips/plush portrait.
+set(RABBIT_SRC "")
+foreach(ext webp png jpg)
+  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/assets/rabbit.${ext})
+    set(RABBIT_SRC ${CMAKE_CURRENT_SOURCE_DIR}/assets/rabbit.${ext})
+  endif()
+endforeach()
+if(NOT MUSE_CLEAN_RELEASE AND RABBIT_SRC)
+  set(RABBIT_FILES "")
+  foreach(fur bw gw ow brw)
+    list(APPEND RABBIT_FILES
+         ${GEN_ASSETS}/rabbit_${fur}.png
+         ${GEN_ASSETS}/rabbit_paw_${fur}.png
+         ${GEN_ASSETS}/rabbit_paw_r_${fur}.png)
+    list(APPEND VPK_EXTRA_FILES
+         FILE ${GEN_ASSETS}/rabbit_${fur}.png rabbit_${fur}.png
+         FILE ${GEN_ASSETS}/rabbit_paw_${fur}.png rabbit_paw_${fur}.png
+         FILE ${GEN_ASSETS}/rabbit_paw_r_${fur}.png rabbit_paw_r_${fur}.png)
+  endforeach()
+  add_custom_command(
+    OUTPUT ${RABBIT_FILES}
+    COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_rabbit.py
+            ${RABBIT_SRC} ${GEN_ASSETS}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_rabbit.py ${RABBIT_SRC}
+    COMMENT "Generating plush rabbit textures (personal build)"
+  )
+  add_custom_target(gen_rabbit DEPENDS ${RABBIT_FILES})
+else()
+  add_custom_target(gen_rabbit)
+endif()
+
 ## Avatar mood clips are rendered from the Muse Gadget SDK's
 ## default character by tools/gen_avatar.py. The character is
 ## Meta's and not covered by the SDK licence, so the clips are
@@ -176,4 +211,4 @@ vita_create_vpk(${PROJECT_NAME}.vpk ${VITA_TITLEID} ${PROJECT_NAME}.self
   ${VPK_EXTRA_FILES}
   FILE cacert.pem cacert.pem
 )
-add_dependencies(${PROJECT_NAME}.vpk-vpk gen_icons gen_avatar)
+add_dependencies(${PROJECT_NAME}.vpk-vpk gen_icons gen_avatar gen_rabbit)
