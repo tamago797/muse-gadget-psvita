@@ -204,7 +204,7 @@ def main():
     src = sys.argv[1]
     out_dir = sys.argv[2] if len(sys.argv) > 2 else "."
     char = cut_out(src)
-    char.thumbnail((512, 512), Image.LANCZOS)
+    char.thumbnail((384, 384), Image.LANCZOS)  # 00.60: smaller texture, display height <=440
     os.makedirs(out_dir, exist_ok=True)
     base = erase_paw(char)
     # Paw sprites are cropped from the recoloured full image so

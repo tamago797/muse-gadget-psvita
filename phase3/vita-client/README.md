@@ -464,3 +464,5 @@ the white blaze/belly; Settings > Rabbit fur, persisted as
 rabbit_color in settings.json.
 Derived from the official style: gitignored, never committed,
 excluded from MUSE_CLEAN_RELEASE.
+
+00.60: rabbit textures load lazily (selected fur colour only, 3 textures instead of 12 at startup; smaller 384px textures) after an on-device launch error 0xFFFFFE with 00.59.

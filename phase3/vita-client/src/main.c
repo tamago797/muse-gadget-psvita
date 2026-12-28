@@ -900,14 +900,48 @@ static const struct { const char *file; int frames; } CLIPS[] = {
 static vita2d_texture *clip_tex[9];
 static vita2d_texture *plush_tex = NULL;
 static vita2d_texture *custom_tex = NULL; /* ux0:/data/muse/avatar.png */
-/* Plush rabbit fur variants (personal): bw/gw/ow/brw */
-static vita2d_texture *rabbit_tex[4];
-static vita2d_texture *rabbit_paw_tex[4];
-static vita2d_texture *rabbit_paw_r_tex[4];
-static int rabbit_idx(void) {
+/* Plush rabbit fur variants (personal): bw/gw/ow/brw.
+ * 00.60: only the selected fur colour is loaded (3 textures),
+ * lazily, instead of all 12 at startup - together with the 9
+ * avatar clip sheets that pushed GPU memory over the edge on
+ * device (error 0xFFFFFE at launch). Switching colour frees
+ * the old set after rendering finishes and loads the new one;
+ * a failed load leaves NULLs and the style falls back. */
+static vita2d_texture *rabbit_tex = NULL;
+static vita2d_texture *rabbit_paw_tex = NULL;
+static vita2d_texture *rabbit_paw_r_tex = NULL;
+static int rabbit_loaded_color = -1;
+static void rabbit_load(void) {
+#ifndef MUSE_CLEAN_RELEASE
+    static const char *fur[4] = {"bw", "gw", "ow", "brw"};
     int i = settings.rabbit_color;
-    if (i < 0 || i > 3 || !rabbit_tex[i]) i = 2; /* orange-white */
-    return i;
+    if (i < 0 || i > 3) i = 2;
+    if (rabbit_tex && rabbit_loaded_color == i) return;
+    vita2d_wait_rendering_done();
+    if (rabbit_tex) vita2d_free_texture(rabbit_tex);
+    if (rabbit_paw_tex) vita2d_free_texture(rabbit_paw_tex);
+    if (rabbit_paw_r_tex) vita2d_free_texture(rabbit_paw_r_tex);
+    rabbit_tex = rabbit_paw_tex = rabbit_paw_r_tex = NULL;
+    rabbit_loaded_color = -1;
+    char path[64], msg[128];
+    snprintf(path, sizeof(path), "app0:/rabbit_%s.png", fur[i]);
+    rabbit_tex = vita2d_load_PNG_file(path);
+    snprintf(path, sizeof(path), "app0:/rabbit_paw_%s.png", fur[i]);
+    rabbit_paw_tex = vita2d_load_PNG_file(path);
+    snprintf(path, sizeof(path), "app0:/rabbit_paw_r_%s.png", fur[i]);
+    rabbit_paw_r_tex = vita2d_load_PNG_file(path);
+    vita2d_texture *rt[3] = {rabbit_tex, rabbit_paw_tex,
+                             rabbit_paw_r_tex};
+    for (int j = 0; j < 3; j++)
+        if (rt[j])
+            vita2d_texture_set_filters(rt[j],
+                SCE_GXM_TEXTURE_FILTER_LINEAR,
+                SCE_GXM_TEXTURE_FILTER_LINEAR);
+    if (rabbit_tex) rabbit_loaded_color = i;
+    snprintf(msg, sizeof(msg), "rabbit load color=%d ok=%d paw=%d",
+             i, rabbit_tex != NULL, rabbit_paw_tex != NULL);
+    voice_log(msg);
+#endif
 }
 static enum anim_mode clip_mode = ANIM_BOOT;
 static unsigned long clip_start_frame = 0;
@@ -990,8 +1024,7 @@ static void draw_background(void) {
 static int effective_avatar_style(void) {
     if (settings.avatar_style == AV_NONE) return AV_NONE;
     if (settings.avatar_style == AV_TREE) return AV_TREE;
-    if (settings.avatar_style == AV_RABBIT &&
-        rabbit_tex[rabbit_idx()])
+    if (settings.avatar_style == AV_RABBIT && rabbit_tex)
         return AV_RABBIT;
     if (settings.avatar_style == AV_PIXEL) {
         for (int i = 0; i < 9; i++)
@@ -1262,7 +1295,7 @@ static void draw_avatar(vita2d_pgf *font, float target_x,
         style == AV_RABBIT) {
         vita2d_texture *tex = style == AV_CUSTOM ? custom_tex
                               : style == AV_RABBIT
-                                    ? rabbit_tex[rabbit_idx()]
+                                    ? rabbit_tex
                                                    : plush_tex;
         float bob = sinf(frame_no * 0.045f) * 6.0f;
         float breathe = 1.0f + sinf(frame_no * 0.03f) * 0.012f;
@@ -1275,8 +1308,8 @@ static void draw_avatar(vita2d_pgf *font, float target_x,
         vita2d_draw_texture_scale(tex, avatar_x - w / 2,
                                   502.0f - h + bob, w / tw, h / th);
         if (style == AV_RABBIT &&
-            rabbit_paw_tex[rabbit_idx()] &&
-            rabbit_paw_r_tex[rabbit_idx()]) {
+            rabbit_paw_tex &&
+            rabbit_paw_r_tex) {
             /* Typing paws: paw sprites (cropped by
              * tools/gen_rabbit.py, base paw erased) alternate
              * up/down and forward/back over the keyboard.
@@ -1290,19 +1323,19 @@ static void draw_avatar(vita2d_pgf *font, float target_x,
             float lift_l = ph > 0 ? ph : 0;
             float lift_r = ph < 0 ? -ph : 0;
             float ptw = (float)vita2d_texture_get_width(
-                rabbit_paw_tex[rabbit_idx()]);
+                rabbit_paw_tex);
             float pth = (float)vita2d_texture_get_height(
-                rabbit_paw_tex[rabbit_idx()]);
+                rabbit_paw_tex);
             if (ptw > 0 && pth > 0) {
                 /* left paw at its original spot */
                 vita2d_draw_texture_scale(
-                    rabbit_paw_tex[rabbit_idx()],
+                    rabbit_paw_tex,
                     base_x + w * 0.17f + ph * w * 0.012f,
                     base_y + h * 0.68f - lift_l * h * 0.022f,
                     pw2 / ptw, ph2 / pth);
                 /* right (mirrored) paw beside the laptop */
                 vita2d_draw_texture_scale(
-                    rabbit_paw_r_tex[rabbit_idx()],
+                    rabbit_paw_r_tex,
                     base_x + w * 0.42f - ph * w * 0.012f,
                     base_y + h * 0.70f - lift_r * h * 0.022f,
                     pw2 * 0.92f / ptw, ph2 * 0.92f / pth);
@@ -1466,11 +1499,14 @@ static void settings_cycle(int row) {
             for (int i = 0; i < 6; i++)
                 if (order[i] == settings.avatar_style) cur = i;
             settings.avatar_style = order[(cur + 1) % 6];
+            if (settings.avatar_style == AV_RABBIT)
+                rabbit_load();
         }
 #endif
         break;
     case 1:
         settings.rabbit_color = (settings.rabbit_color + 1) % 4;
+        if (settings.avatar_style == AV_RABBIT) rabbit_load();
         break;
     case 2:
         settings.smooth = !settings.smooth;
@@ -1554,7 +1590,7 @@ int main(int argc, char *argv[]) {
     cfg.factory = tls_factory;
     cfg.destroy = tls_destroy;
     cfg.display_name = "PS Vita";
-    cfg.version = "0.5.9";
+    cfg.version = "0.6.0";
     cfg.timeout_ms = 15000;
     g_link = muse_link_create(&cfg);
     SceUID thid = sceKernelCreateThread("muse_link", link_thread,
@@ -1580,31 +1616,9 @@ int main(int argc, char *argv[]) {
         vita2d_texture_set_filters(plush_tex,
                                    SCE_GXM_TEXTURE_FILTER_LINEAR,
                                    SCE_GXM_TEXTURE_FILTER_LINEAR);
-#ifndef MUSE_CLEAN_RELEASE
-    {
-        static const char *fur[4] = {"bw", "gw", "ow", "brw"};
-        for (int i = 0; i < 4; i++) {
-            char path[64];
-            snprintf(path, sizeof(path), "app0:/rabbit_%s.png",
-                     fur[i]);
-            rabbit_tex[i] = vita2d_load_PNG_file(path);
-            snprintf(path, sizeof(path),
-                     "app0:/rabbit_paw_%s.png", fur[i]);
-            rabbit_paw_tex[i] = vita2d_load_PNG_file(path);
-            snprintf(path, sizeof(path),
-                     "app0:/rabbit_paw_r_%s.png", fur[i]);
-            rabbit_paw_r_tex[i] = vita2d_load_PNG_file(path);
-            vita2d_texture *rt[3] = {rabbit_tex[i],
-                                     rabbit_paw_tex[i],
-                                     rabbit_paw_r_tex[i]};
-            for (int j = 0; j < 3; j++)
-                if (rt[j])
-                    vita2d_texture_set_filters(
-                        rt[j], SCE_GXM_TEXTURE_FILTER_LINEAR,
-                        SCE_GXM_TEXTURE_FILTER_LINEAR);
-        }
-    }
-#endif
+    /* Rabbit textures load lazily (00.60): only when the
+     * saved style is the rabbit, otherwise on first switch. */
+    if (settings.avatar_style == AV_RABBIT) rabbit_load();
     custom_tex = vita2d_load_PNG_file("ux0:/data/muse/avatar.png");
     if (custom_tex)
         vita2d_texture_set_filters(custom_tex,
@@ -2087,6 +2101,9 @@ int main(int argc, char *argv[]) {
     for (int i = 0; i < 9; i++)
         if (clip_tex[i]) vita2d_free_texture(clip_tex[i]);
     if (plush_tex) vita2d_free_texture(plush_tex);
+    if (rabbit_tex) vita2d_free_texture(rabbit_tex);
+    if (rabbit_paw_tex) vita2d_free_texture(rabbit_paw_tex);
+    if (rabbit_paw_r_tex) vita2d_free_texture(rabbit_paw_r_tex);
     if (custom_tex) vita2d_free_texture(custom_tex);
     vita2d_free_pgf(font);
     vita2d_fini();
