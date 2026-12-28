@@ -1335,6 +1335,10 @@ static int handle_service_payload(muse_link *l, const uint8_t *data,
             l->chat_sub_open = 0;
             l->chat_sub_pending = 0;
             l->chat_sub_stream_id = 0;
+            /* allow idle to reopen subscribe (presence/approvals
+             * must not go stale); clear presence meanwhile */
+            l->chat_sub_attempted = 0;
+            chat_queue_presence(l, MUSE_PRESENCE_IDLE, "");
             return 0;
         }
         return 0;
