@@ -140,12 +140,24 @@ def recolor(img, base):
     # white-keep regions, in cropped-character fractions; paw
     # sprites are small crops, so callers pass full-size images
     # only and crop paws from the recoloured result.
+    # Dutch mask (00.62): colour covers the ears, crown, around
+    # the eyes and the cheeks; only a narrow white blaze down
+    # the nose bridge, the muzzle around the mouth and the belly
+    # stay white. (00.61 kept a wide band across the face, so
+    # the eye/cheek area stayed cream.)
     keep = Image.new("L", (w, h), 0)
-    for cx, cy, rx, ry in ((0.50, 0.48, 0.085, 0.15),   # face blaze
-                           (0.44, 0.73, 0.14, 0.13),    # belly
-                           (0.50, 0.30, 0.30, 0.06)):   # muzzle band
-        m = _ellipse_mask((w, h), cx, cy, rx, ry)
+    for cx, cy, rx, ry, blur in (
+            (0.465, 0.44, 0.034, 0.125, 7),   # narrow nose blaze
+            (0.465, 0.545, 0.058, 0.036, 8),  # muzzle / mouth
+            (0.44, 0.73, 0.14, 0.13, 18)):    # belly
+        m = _ellipse_mask((w, h), cx, cy, rx, ry, blur=blur)
         keep = Image.composite(Image.new("L", (w, h), 255), keep, m)
+    # force-colour face mask: cheek/eye fur is pale cream (low
+    # R-B) so the warm-fur detector alone leaves it white; inside
+    # this ellipse (below the headset band) fur is coloured
+    # regardless, minus the keep/exclusion zones above.
+    force = _ellipse_mask((w, h), 0.465, 0.47, 0.205, 0.135,
+                          blur=14)
     # exclusion zones: laptop (right-lower), desk (bottom),
     # headset cups - neutral props must not take the fur colour
     excl = Image.new("L", (w, h), 0)
@@ -159,6 +171,7 @@ def recolor(img, base):
     px = src.load()
     kp = keep.load()
     ep = excl.load()
+    fp = force.load()
     out = Image.new("RGBA", (w, h))
     op = out.load()
     for y in range(h):
@@ -170,6 +183,8 @@ def recolor(img, base):
             fur = max(0.0, min(1.0, (r - b - 4) / 26.0))
             if r < 90:
                 fur = 0.0
+            else:
+                fur = max(fur, 0.95 * fp[x, y] / 255.0)
             keep_w = kp[x, y] / 255.0
             amt = fur * (1.0 - keep_w * 0.92) * \
                 (1.0 - ep[x, y] / 255.0)

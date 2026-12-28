@@ -465,5 +465,6 @@ rabbit_color in settings.json.
 Derived from the official style: gitignored, never committed,
 excluded from MUSE_CLEAN_RELEASE.
 
+00.62: rabbit fur is now a Dutch-rabbit mask - colour around the eyes, cheeks, ears and crown, keeping only a narrow white nose blaze, muzzle and belly (all four colourways).
 00.61: rabbit paw fix - fur-masked paw sprites (no boxy desk/laptop ghost), right paw moved from the laptop lid to the keyboard edge, smaller typing amplitude.
 00.60: rabbit textures load lazily (selected fur colour only, 3 textures instead of 12 at startup; smaller 384px textures) after an on-device launch error 0xFFFFFE with 00.59.
